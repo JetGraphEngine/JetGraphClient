@@ -396,7 +396,7 @@ impl Jetgraph {
         }
     }
 
-    #[tool(description = "How many distinct counterparties a node has on one edge type (pairs, not events: use cypher_read sum(r.tx_count) for events). When approximate is true, report the count as about N. Counts only live pairs, so expired pairs (state_ttl_secs) are not included.")]
+    #[tool(description = "How many distinct counterparties a node has on one edge type (pairs, not events: use cypher_read sum(r.tx_count) for events). For multiple edge types or comparing up to 100 nodes in one call, use cypher_read with degree(n, 'EDGE', 'out'|'in'|'both'). When approximate is true, report the count as about N. Counts only live pairs, so expired pairs (state_ttl_secs) are not included.")]
     async fn get_neighbor_count(&self, Parameters(args): Parameters<CountArgs>) -> CallToolResult {
         let node = match node_ref(&args.node_type, &args.external_id) {
             Ok(node) => node,
@@ -646,7 +646,7 @@ impl Jetgraph {
     }
 
     #[tool(
-        description = "One read-only Cypher statement for a pattern the other tools do not express. CREATE, MERGE, DELETE, SET, REMOVE, and DROP are rejected. LIMIT above 100 is rejected; a missing LIMIT becomes 100. For unanchored rankings, keep RETURN <key>, <agg> ORDER BY <agg> DESC LIMIT k in one single block (never stage an unanchored aggregation before WITH)."
+        description = "One read-only Cypher statement for a pattern the other tools do not express. CREATE, MERGE, DELETE, SET, REMOVE, and DROP are rejected. LIMIT above 100 is rejected; a missing LIMIT becomes 100. Use degree(n, 'EDGE', 'out'|'in'|'both') for O(1) multi-edge or funnel pair counts across nodes without scanning edges; never chain independent OPTIONAL MATCH fan-outs on a hub (bind (e, h) once, then OPTIONAL MATCH (e)-[r2:EDGE2]->(h)); and for unanchored rankings keep RETURN <key>, <agg> ORDER BY <agg> DESC LIMIT k in one single block (never stage an unanchored aggregation before WITH)."
     )]
     async fn cypher_read(&self, Parameters(args): Parameters<CypherArgs>) -> CallToolResult {
         let query = match guard::prepare_cypher(&args.query) {
