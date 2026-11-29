@@ -152,10 +152,20 @@ impl SchemaClient {
             symmetric,
             description: description.to_string(),
             business_meaning: business_meaning.to_string(),
+            forward_only: false,
         };
+        self.register_compact_edge_type_spec(req).await
+    }
+
+    /// Register a compact edge type directly from a [`schema_proto::CompactEdgeTypeSpec`]
+    /// (for advanced options such as `forward_only = true` or custom histogram settings).
+    pub async fn register_compact_edge_type_spec(
+        &mut self,
+        spec: schema_proto::CompactEdgeTypeSpec,
+    ) -> Result<u32, ClientError> {
         let r = self
             .client
-            .register_compact_edge_type(req)
+            .register_compact_edge_type(spec)
             .await
             .map_err(ClientError::from)?;
         Ok(r.into_inner().edge_type_id)
@@ -237,6 +247,7 @@ impl SchemaClient {
             symmetric,
             description: description.to_string(),
             business_meaning: business_meaning.to_string(),
+            forward_only: false,
         };
         let r = self
             .client
@@ -521,6 +532,7 @@ impl SchemaClient {
                             Some(e.bool_property)
                         },
                         is_symmetric: e.is_symmetric,
+                        forward_only: e.forward_only,
                         description: e.description,
                         business_meaning: e.business_meaning,
                         minimal_payload: e.minimal_payload,
@@ -593,6 +605,8 @@ pub struct EdgeTypeInfo {
     /// True when the edge type was registered as symmetric (undirected).
     /// Upserts normalize to (min(src,dst), max(src,dst)) and queries return out ∪ in.
     pub is_symmetric: bool,
+    /// True when registered with `forward_only = true` (no inverse index).
+    pub forward_only: bool,
     /// Plain-language description. Empty when none was written.
     pub description: String,
     /// Why this relationship exists in the business. Empty when none was written.

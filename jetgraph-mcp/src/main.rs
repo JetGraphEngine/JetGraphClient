@@ -301,6 +301,7 @@ impl Jetgraph {
                     "description": edge.description,
                     "business_meaning": edge.business_meaning,
                     "symmetric": edge.is_symmetric,
+                    "forward_only": edge.forward_only,
                     "minimal_payload": edge.minimal_payload,
                     "state_ttl_secs": edge.state_ttl_secs,
                     "activity_tick_secs": edge.tick_size_secs,

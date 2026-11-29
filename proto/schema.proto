@@ -85,6 +85,8 @@ message CompactEdgeTypeSpec {
     string description = 12;
     // Why this relationship exists in the business.
     string business_meaning = 13;
+    // When true, disables the in-RAM inverse adjacency index (outbound traversals only).
+    bool forward_only = 14;
 }
 
 message ActivityBitmapConfig {
@@ -163,6 +165,8 @@ message EdgeTypeInfo {
     uint64 pair_count     = 14;
     // Live O(1) count of distinct source nodes that have at least one edge of this type.
     uint64 src_node_count = 15;
+    // True when registered with forward_only = true (no inverse index).
+    bool forward_only     = 16;
 }
 
 message PropertyInfo {
