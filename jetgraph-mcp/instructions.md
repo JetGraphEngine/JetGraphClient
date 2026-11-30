@@ -45,6 +45,7 @@ Two different bin sets exist. r.bins is per pair (this src with this dst). get_h
 - Always use the same edge_type and the same window on every node you compare.
 
 6. ANALYSIS PLAYBOOK (answer a question by combining these)
+Start with the composite tools (section 10) when one matches: profile_entity for "profile/investigate this entity", compare_entities for "compare these entities", detect_activity_change for "burst/accelerating/cooling", investigate_relationship for "is this pair new/concentrated", explore_neighborhood for "top counterparties/shared neighbors around this entity". Use the point-tool playbook below only for follow-ups.
 Profile an entity: get_schema, then for each edge type touching its node type: get_neighbor_count, get_last_neighbor, get_histogram (source side), and get_feature_vector when enabled. Summarize breadth (counterparties), volume (events), value (histogram bins or approx_sum), and recency.
 Is this relationship new? get_edge_state. found: false is novelty only if the TTL rule in section 3 allows it. If found, compare tx_count with activity_counts: a small tx_count with all activity in the newest ticks is a recent relationship; a large tx_count with activity spread over many ticks is established.
 Burst or acceleration: get_histogram for a short window (for example window_hours: 24) and a longer baseline (window_days within daily_slots) on the same node and edge type; compare rates per hour, not raw totals. A short-window rate far above the baseline rate is acceleration; far below is cooling.
@@ -86,7 +87,19 @@ Always follow a surprising number with a second, independent check (a different 
 - Threshold units for epoch_secs: the evaluator converts the timestamp to elapsed DAYS ((now_secs - value) / 86400; null -> infinity) before comparing; op: 'gt', threshold: 30 means inactive for more than 30 days.
 - create_segment combines signals with logic 'all', 'any', or 'weighted' (condition weight, min_confidence default 0.5; reason supports {value}, {threshold}, {delta}, {pct}). create_signal and create_segment change evaluator configuration only, not the graph. list_segment_members returns only nodes the evaluator has already processed, so an empty list right after creation is normal.
 
-10. HOW TO REPORT
+10. COMPOSITE TOOLS (profile_entity, compare_entities, detect_activity_change, investigate_relationship, explore_neighborhood)
+Prefer these before chaining point tools: the server runs the point tools and Cypher batches for you, does the arithmetic in Rust, and returns one evidence envelope. Drop to point tools or cypher_read only for follow-ups the composite did not cover.
+Envelope (identical on both MCP servers): { tool, server_time_secs, subject, data, derived, caveats, evidence: [{source, window, precision}], suggested_next }. precision is exact | approximate | lower_bound. A section that failed is present with an error field; read the surviving sections and name what is missing.
+Derived-metric formulas (the server computes these; never recompute them yourself):
+- age_secs = server_time_secs - last_seen_secs (saturating at 0).
+- Burst: short_rate = short_events / short_hours. Baseline EXCLUDES the short window: baseline_events = max(long_events - short_events, 0) over (baseline_days x 24 - short_hours) hours. ratio = short_rate / baseline_rate. Verdict: accelerating when ratio >= 2 (or baseline is 0 and short > 0), cooling when ratio <= 0.5, steady otherwise, insufficient_data when both windows are 0 events or the histogram is unavailable.
+- Concentration: share = pair activity events / node histogram total_events over a matched window. concentrated when share >= 0.5, shared when >= 0.2, spread below that, insufficient_data when the node total is 0 or unavailable.
+- Novelty: found:false is never_seen only when state_ttl_secs is 0; with a TTL it is no_live_record_within_retention. A found pair is single_event when tx_count <= 1, thin when tx_count <= 2, otherwise established.
+- Saturation: activity_counts are lower bounds; the server flags possible saturation when a count reaches 90% of 7 x ticks in the window, and histogram totals as lower bounds when any bin_count >= 255.
+- Value bins: bin_labels quote ranges from bin_boundaries (bin 0 is < b[0], bin i is b[i-1] to b[i], last bin is >= b[6]); never average bins.
+- compare_entities uses the SAME window and edge types for every row; derived gives per-metric median, rank, and delta_from_median_pct. An outlier flag is an observation, not a cause.
+
+11. HOW TO REPORT
 - Always identify nodes by their external_id (e.g. NodeType:external_id), never by internal engine numbers (node_id, id(n), startNode/endNode, neighbor_node_id, or next_cursor), unless external_id is null or absent.
 - State the definitions you used: edge types, properties or fields, windows (with server_time_secs), thresholds, and scores.
 - Mark each figure as exact, approximate, or lower bound (sections 2 and 3), and name the reason.

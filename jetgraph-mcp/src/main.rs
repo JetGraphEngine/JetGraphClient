@@ -3,7 +3,10 @@
 //! Cursor, or any other MCP host, is the agent. This process only runs tools
 //! against the engine and the segment evaluator.
 
+mod composite;
 mod guard;
+
+use crate::composite as comp;
 
 use std::time::Duration;
 
@@ -143,6 +146,65 @@ struct SimilarArgs {
     /// Drop candidates below this weighted overlap. Default 0.
     #[serde(default)]
     min_similarity: f32,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CompareArgs {
+    node_type: String,
+    /// Between 2 and 20 external ids, all compared on identical windows.
+    external_ids: Vec<String>,
+    /// Optional subset of edge types for the breadth total. Default: all touching the node type.
+    #[serde(default)]
+    edge_types: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct BurstArgs {
+    node_type: String,
+    external_id: String,
+    edge_type: String,
+    #[serde(default = "default_short_hours")]
+    short_hours: u32,
+    #[serde(default = "default_baseline_days")]
+    baseline_days: u32,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RelationshipArgs {
+    edge_type: String,
+    src_type: String,
+    src_id: String,
+    dst_type: String,
+    dst_id: String,
+    /// Matched window for pair-vs-node concentration. Default 86400 (24h).
+    #[serde(default = "default_window_secs")]
+    window_secs: u64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExploreArgs {
+    node_type: String,
+    external_id: String,
+    #[serde(default)]
+    edge_types: Vec<String>,
+    /// 1 or 2. Default 1.
+    #[serde(default = "default_hops")]
+    hops: u32,
+    #[serde(default)]
+    k: Option<u32>,
+}
+
+fn default_short_hours() -> u32 {
+    24
+}
+fn default_baseline_days() -> u32 {
+    7
+}
+fn default_window_secs() -> u64 {
+    86_400
+}
+fn default_hops() -> u32 {
+    1
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -397,7 +459,9 @@ impl Jetgraph {
         }
     }
 
-    #[tool(description = "How many distinct counterparties a node has on one edge type (pairs, not events: use cypher_read sum(r.tx_count) for events). For multiple edge types or comparing up to 100 nodes in one call, use cypher_read with degree(n, 'EDGE', 'out'|'in'|'both'). When approximate is true, report the count as about N. Counts only live pairs, so expired pairs (state_ttl_secs) are not included.")]
+    #[tool(
+        description = "How many distinct counterparties a node has on one edge type (pairs, not events: use cypher_read sum(r.tx_count) for events). For multiple edge types or comparing up to 100 nodes in one call, use cypher_read with degree(n, 'EDGE', 'out'|'in'|'both'). When approximate is true, report the count as about N. Counts only live pairs, so expired pairs (state_ttl_secs) are not included."
+    )]
     async fn get_neighbor_count(&self, Parameters(args): Parameters<CountArgs>) -> CallToolResult {
         let node = match node_ref(&args.node_type, &args.external_id) {
             Ok(node) => node,
@@ -647,6 +711,487 @@ impl Jetgraph {
     }
 
     #[tool(
+        description = "COMPOSITE: full entity profile in one call — counterparty breadth per edge type (one O(1) degree() batch), recency as age_secs, source histograms with bin ranges, stored feature vector (fallback slots listed, not hidden), fraud and segment context. Sections that fail carry an error field instead of failing the call. Prefer this over chaining get_neighbor_count/get_last_neighbor/get_histogram/get_feature_vector."
+    )]
+    async fn profile_entity(&self, Parameters(args): Parameters<NodeArgs>) -> CallToolResult {
+        match self.profile_value(&args.node_type, &args.external_id).await {
+            Ok(value) => tool_ok(value),
+            Err(error) => tool_err(error),
+        }
+    }
+
+    #[tool(
+        description = "COMPOSITE: compare 2-20 entities of one type on IDENTICAL windows/edge types. Returns per-entity summaries plus server-computed median, rank, delta_from_median_pct and outlier flags for total counterparty breadth. Replaces running a full profile per entity by hand."
+    )]
+    async fn compare_entities(&self, Parameters(args): Parameters<CompareArgs>) -> CallToolResult {
+        if args.external_ids.len() < 2 || args.external_ids.len() > comp::MAX_COMPARE {
+            return tool_err("external_ids must contain between 2 and 20 ids");
+        }
+        let server = now_secs();
+        let mut rows = Vec::new();
+        let mut totals: Vec<f64> = Vec::new();
+        let mut caveats: Vec<String> = Vec::new();
+        for id in &args.external_ids {
+            match self.profile_value(&args.node_type, id).await {
+                Ok(profile) => {
+                    let breadth = profile
+                        .pointer("/data/breadth")
+                        .cloned()
+                        .unwrap_or(json!({}));
+                    let mut total = 0.0f64;
+                    if let Some(obj) = breadth.as_object() {
+                        for (edge, entry) in obj {
+                            if !args.edge_types.is_empty()
+                                && !args.edge_types.iter().any(|e| e.eq_ignore_ascii_case(edge))
+                            {
+                                continue;
+                            }
+                            total += entry.get("count").and_then(Value::as_f64).unwrap_or(0.0);
+                        }
+                    }
+                    totals.push(total);
+                    let ages: Vec<u64> = profile
+                        .pointer("/derived/ages_secs")
+                        .and_then(Value::as_object)
+                        .map(|o| o.values().filter_map(Value::as_u64).collect())
+                        .unwrap_or_default();
+                    rows.push(json!({
+                        "external_id": id, "total_counterparties": total,
+                        "breadth": breadth,
+                        "most_recent_age_secs": ages.into_iter().min(),
+                        "profile_caveats": profile.get("caveats").cloned().unwrap_or(json!([])),
+                    }));
+                }
+                Err(error) => {
+                    totals.push(0.0);
+                    rows.push(json!({ "external_id": id, "error": error }));
+                }
+            }
+        }
+        if rows.iter().any(|r| r.get("error").is_some()) {
+            caveats.push(
+                "some entities failed to profile; their total is 0 and must not be ranked".into(),
+            );
+        }
+        let derived_rows = comp::compare_derived(&totals);
+        for (row, derived) in rows.iter_mut().zip(derived_rows.iter()) {
+            row["derived_breadth"] = derived.clone();
+        }
+        tool_ok(comp::envelope(
+            "compare_entities",
+            server,
+            json!({ "node_type": args.node_type, "external_ids": args.external_ids }),
+            json!({ "rows": rows, "edge_types": args.edge_types }),
+            json!({ "breadth": derived_rows }),
+            caveats,
+            vec![
+                json!({ "source": "profile_entity per entity (degree batch + histograms)", "precision": "exact for degree counts; see per-profile caveats" }),
+            ],
+            vec![
+                "profile_entity",
+                "detect_activity_change",
+                "explore_neighborhood",
+            ],
+        ))
+    }
+
+    #[tool(
+        description = "COMPOSITE: burst/cooling detection for one node+edge type. Compares short-window rate/hour against a baseline that EXCLUDES the short window (long total minus short total), so equal raw totals are never misread as 'no change'. Verdict: accelerating|steady|cooling|insufficient_data, computed server-side."
+    )]
+    async fn detect_activity_change(
+        &self,
+        Parameters(args): Parameters<BurstArgs>,
+    ) -> CallToolResult {
+        if args.short_hours == 0
+            || args.short_hours > 1440
+            || args.baseline_days == 0
+            || args.baseline_days > 365
+        {
+            return tool_err("short_hours must be 1..=1440 and baseline_days 1..=365");
+        }
+        if (args.baseline_days as u64) * 24 <= args.short_hours as u64 {
+            return tool_err("baseline window must be longer than the short window");
+        }
+        let server = now_secs();
+        let short = result_json(
+            self.get_histogram(Parameters(HistogramArgs {
+                node_type: args.node_type.clone(),
+                external_id: args.external_id.clone(),
+                edge_type: args.edge_type.clone(),
+                window_hours: args.short_hours,
+                window_days: 0,
+            }))
+            .await,
+        );
+        let long = result_json(
+            self.get_histogram(Parameters(HistogramArgs {
+                node_type: args.node_type.clone(),
+                external_id: args.external_id.clone(),
+                edge_type: args.edge_type.clone(),
+                window_hours: 0,
+                window_days: args.baseline_days,
+            }))
+            .await,
+        );
+        let (short, long) = match (short, long) {
+            (Ok(s), Ok(l)) => (s, l),
+            (Err(e), _) | (_, Err(e)) => {
+                return tool_ok(comp::envelope("detect_activity_change", server,
+                    json!({ "node_type": args.node_type, "external_id": args.external_id, "edge_type": args.edge_type }),
+                    json!({ "error": e }), json!({ "verdict": "insufficient_data" }),
+                    vec!["histogram unavailable for this node/edge (check node_histogram.enabled_for_src in get_schema)".into()],
+                    vec![], vec!["get_schema", "profile_entity"]));
+            }
+        };
+        let short_events = short
+            .get("total_events")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let long_events = long
+            .get("total_events")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let burst = comp::burst(
+            short_events,
+            args.short_hours as f64,
+            long_events,
+            args.baseline_days as f64,
+        );
+        let mut caveats = Vec::new();
+        let short_bins: Vec<u64> = short
+            .get("bin_counts")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        if comp::histogram_may_be_saturated(&short_bins) {
+            caveats
+                .push("a short-window bin_count is >= 255: total_events is a lower bound".into());
+        }
+        caveats.push("baseline excludes the short window: baseline_events = long-window total minus short-window total".into());
+        // Feature-vector regularity (distinct active ticks vs volume) when available.
+        let mut regularity = json!({ "available": false });
+        if let Ok(fv) = result_json(
+            self.get_feature_vector(Parameters(NodeArgs {
+                node_type: args.node_type.clone(),
+                external_id: args.external_id.clone(),
+            }))
+            .await,
+        ) {
+            let slots: Vec<Value> = fv
+                .get("slots")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| {
+                    let n = s.get("name").and_then(Value::as_str).unwrap_or("");
+                    !s.get("used_fallback")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        && (n.contains("activity_tick_count") || n.contains("event_count"))
+                })
+                .collect();
+            if !slots.is_empty() {
+                regularity = json!({ "available": true, "slots": slots });
+            }
+        }
+        tool_ok(comp::envelope(
+            "detect_activity_change",
+            server,
+            json!({ "node_type": args.node_type, "external_id": args.external_id, "edge_type": args.edge_type }),
+            json!({ "short": short, "long": long, "regularity": regularity }),
+            burst,
+            caveats,
+            vec![
+                json!({ "source": "get_histogram short+long, identical edge_type", "precision": "exact unless saturation caveat applies" }),
+            ],
+            vec!["profile_entity", "explore_neighborhood"],
+        ))
+    }
+
+    #[tool(
+        description = "COMPOSITE: deep-dive one (src,dst) pair — pair state, server-computed novelty applying the state_ttl_secs rule (found:false is never_seen only when TTL is 0), age, and concentration (pair activity / node total over a matched window). Verdicts and shares are computed server-side."
+    )]
+    async fn investigate_relationship(
+        &self,
+        Parameters(args): Parameters<RelationshipArgs>,
+    ) -> CallToolResult {
+        if args.window_secs == 0 || args.window_secs > 31 * 86_400 {
+            return tool_err("window_secs must be 1..=2678400");
+        }
+        let server = now_secs();
+        let schema = match self.schema_value().await {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        };
+        let edge = find_edge(&schema, &args.edge_type)
+            .cloned()
+            .unwrap_or(json!({}));
+        let ttl = edge
+            .get("state_ttl_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let tick = edge
+            .get("activity_tick_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let state = match result_json(
+            self.get_edge_state(Parameters(EdgeStateArgs {
+                edge_type: args.edge_type.clone(),
+                src_type: args.src_type.clone(),
+                src_id: args.src_id.clone(),
+                dst_type: args.dst_type.clone(),
+                dst_id: args.dst_id.clone(),
+                activity_windows_secs: vec![args.window_secs],
+            }))
+            .await,
+        ) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        };
+        let found = state.get("found").and_then(Value::as_bool).unwrap_or(false);
+        let tx_count = state.get("tx_count").and_then(Value::as_u64).unwrap_or(0);
+        let last_seen = state
+            .get("last_seen_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let pair_activity = state
+            .get("activity_counts")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let mut caveats = Vec::new();
+        if edge
+            .get("minimal_payload")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            caveats.push(
+                "static (minimal_payload) edge: no activity bitmap, tx_count is not an event count"
+                    .into(),
+            );
+        }
+        if comp::activity_may_be_saturated(pair_activity as u64, args.window_secs, tick) {
+            caveats.push("pair activity_counts may be saturated (3-bit ticks cap at 7): treat as lower bound".into());
+        }
+        // Matched-window node total for concentration (source side only).
+        let mut concentration = comp::concentration(pair_activity, 0.0);
+        let mut node_total = Value::Null;
+        let hist_enabled = edge
+            .pointer("/node_histogram/enabled_for_src")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if found
+            && hist_enabled
+            && edge.get("from").and_then(Value::as_str) == Some(args.src_type.as_str())
+        {
+            let (wh, wd) = if args.window_secs % 86_400 == 0 {
+                (0, (args.window_secs / 86_400) as u32)
+            } else {
+                ((args.window_secs.div_ceil(3600)) as u32, 0)
+            };
+            if let Ok(hist) = result_json(
+                self.get_histogram(Parameters(HistogramArgs {
+                    node_type: args.src_type.clone(),
+                    external_id: args.src_id.clone(),
+                    edge_type: args.edge_type.clone(),
+                    window_hours: wh,
+                    window_days: wd,
+                }))
+                .await,
+            ) {
+                let total = hist
+                    .get("total_events")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                node_total = json!(total);
+                concentration = comp::concentration(pair_activity, total);
+            }
+        }
+        if !found && ttl > 0 {
+            caveats.push(format!("no live record, but pairs idle longer than state_ttl_secs={ttl} are deleted: this is not proof the pair never existed"));
+        }
+        tool_ok(comp::envelope(
+            "investigate_relationship",
+            server,
+            json!({ "edge_type": args.edge_type, "src": format!("{}:{}", args.src_type, args.src_id), "dst": format!("{}:{}", args.dst_type, args.dst_id) }),
+            json!({ "pair": state, "node_total_events_matched_window": node_total, "edge": {
+                "state_ttl_secs": ttl, "activity_tick_secs": tick,
+                "tracked_property": edge.get("tracked_property"), "minimal_payload": edge.get("minimal_payload"),
+            }}),
+            json!({
+                "novelty": comp::novelty(found, tx_count, ttl),
+                "age_secs": if found { json!(comp::age_secs(server, last_seen)) } else { Value::Null },
+                "concentration": concentration,
+            }),
+            caveats,
+            vec![
+                json!({ "source": "get_edge_state + matched-window get_histogram", "precision": "activity_counts are lower bounds; approx_sum is approximate" }),
+            ],
+            vec!["profile_entity", "explore_neighborhood", "find_similar"],
+        ))
+    }
+
+    #[tool(
+        description = "COMPOSITE: bounded ego-network — top counterparties per edge type WITH pair payloads (tx_count, approx_sum, last_seen, age) from anchored single-block Top-K Cypher, ranked by events. hops=2 also returns second-hop nodes with the count of distinct intermediates connecting them (shared-counterparty pattern, no fan-out chains). k <= 25."
+    )]
+    async fn explore_neighborhood(
+        &self,
+        Parameters(args): Parameters<ExploreArgs>,
+    ) -> CallToolResult {
+        let k = match guard::clamp_page(args.k, 10, MAX_SIMILAR) {
+            Ok(k) => k,
+            Err(e) => return tool_err(e.replace("limit", "k")),
+        };
+        if !(1..=2).contains(&args.hops) {
+            return tool_err("hops must be 1 or 2");
+        }
+        if !comp::valid_ident(&args.node_type) {
+            return tool_err("node_type must be an identifier");
+        }
+        let server = now_secs();
+        let schema = match self.schema_value().await {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        };
+        let mut edges: Vec<Value> = schema
+            .get("edge_types")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| {
+                edge_touches(e, &args.node_type)
+                    && (args.edge_types.is_empty()
+                        || args.edge_types.iter().any(|t| {
+                            t.eq_ignore_ascii_case(
+                                e.get("name").and_then(Value::as_str).unwrap_or(""),
+                            )
+                        }))
+            })
+            .collect();
+        edges.truncate(comp::MAX_EDGE_TYPES);
+        let mut sections = serde_json::Map::new();
+        let mut caveats = vec!["top counterparties are ranked per edge type by tx_count for this anchored node; approx_sum is approximate".to_string()];
+        for edge in &edges {
+            let name = edge
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if !comp::valid_ident(&name) {
+                continue;
+            }
+            let symmetric = edge
+                .get("symmetric")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_src = edge.get("from").and_then(Value::as_str) == Some(args.node_type.as_str());
+            let (pattern, other_type) = if symmetric {
+                (
+                    format!(
+                        "(n:{nt} {{external_id: $id}})-[r:{name}]-(m)",
+                        nt = args.node_type
+                    ),
+                    edge.get("to")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&args.node_type)
+                        .to_string(),
+                )
+            } else if is_src {
+                (
+                    format!(
+                        "(n:{nt} {{external_id: $id}})-[r:{name}]->(m)",
+                        nt = args.node_type
+                    ),
+                    edge.get("to")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            } else {
+                (
+                    format!(
+                        "(n:{nt} {{external_id: $id}})<-[r:{name}]-(m)",
+                        nt = args.node_type
+                    ),
+                    edge.get("from")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            };
+            let query = format!("MATCH {pattern} RETURN m.external_id AS counterparty, r.tx_count AS events, r.approx_sum AS amount, r.last_seen AS last_seen ORDER BY events DESC LIMIT {k}");
+            let mut section = match self
+                .cypher_value(&query, json!({ "id": args.external_id }))
+                .await
+            {
+                Ok(body) => {
+                    let mut rows = body.get("rows").cloned().unwrap_or(json!([]));
+                    if let Some(arr) = rows.as_array_mut() {
+                        for row in arr.iter_mut() {
+                            let ls = row.get("last_seen").and_then(Value::as_u64).unwrap_or(0);
+                            row["counterparty_type"] = json!(other_type);
+                            row["age_secs"] = json!(comp::age_secs(server, ls));
+                        }
+                    }
+                    json!({ "counterparty_type": other_type, "top": rows, "truncated": body.get("truncated") })
+                }
+                Err(e) => json!({ "error": e }),
+            };
+            if args.hops == 2 && section.get("error").is_none() {
+                let hop2_pattern = if symmetric {
+                    format!(
+                        "(n:{nt} {{external_id: $id}})-[r1:{name}]-(m)-[r2:{name}]-(x)",
+                        nt = args.node_type
+                    )
+                } else if is_src {
+                    format!(
+                        "(n:{nt} {{external_id: $id}})-[r1:{name}]->(m)-[r2:{name}]->(x)",
+                        nt = args.node_type
+                    )
+                } else {
+                    format!(
+                        "(n:{nt} {{external_id: $id}})<-[r1:{name}]-(m)<-[r2:{name}]-(x)",
+                        nt = args.node_type
+                    )
+                };
+                let q2 = format!("MATCH {hop2_pattern} WHERE x.external_id <> $id RETURN x.external_id AS counterparty, count(m) AS via_count, sum(r2.tx_count) AS events ORDER BY via_count DESC LIMIT {k}");
+                section["second_hop"] = match self
+                    .cypher_value(&q2, json!({ "id": args.external_id }))
+                    .await
+                {
+                    Ok(body) => body.get("rows").cloned().unwrap_or(json!([])),
+                    Err(e) => json!({ "error": e }),
+                };
+            }
+            if edge
+                .get("minimal_payload")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                caveats.push(format!(
+                    "{name} is static: events/amount are a score, not event counts or money"
+                ));
+            }
+            sections.insert(name, section);
+        }
+        tool_ok(comp::envelope(
+            "explore_neighborhood",
+            server,
+            json!({ "node_type": args.node_type, "external_id": args.external_id, "hops": args.hops, "k": k }),
+            json!({ "edges": Value::Object(sections) }),
+            json!({ "edge_types_covered": edges.len() }),
+            caveats,
+            vec![
+                json!({ "source": "anchored Top-K cypher_read per edge type", "precision": "tx_count exact; approx_sum approximate" }),
+            ],
+            vec!["investigate_relationship", "find_similar", "profile_entity"],
+        ))
+    }
+
+    #[tool(
         description = "One read-only Cypher statement for a pattern the other tools do not express. CREATE, MERGE, DELETE, SET, REMOVE, and DROP are rejected. LIMIT above 100 is rejected; a missing LIMIT becomes 100. Use degree(n, 'EDGE', 'out'|'in'|'both') for O(1) multi-edge or funnel pair counts across nodes without scanning edges; never chain independent OPTIONAL MATCH fan-outs on a hub (bind (e, h) once, then OPTIONAL MATCH (e)-[r2:EDGE2]->(h)); and for unanchored rankings keep RETURN <key>, <agg> ORDER BY <agg> DESC LIMIT k in one single block (never stage an unanchored aggregation before WITH)."
     )]
     async fn cypher_read(&self, Parameters(args): Parameters<CypherArgs>) -> CallToolResult {
@@ -851,6 +1396,309 @@ impl Jetgraph {
         }
     }
 
+    async fn schema_value(&self) -> Result<Value, String> {
+        result_json(self.get_schema().await)
+    }
+
+    async fn cypher_value(&self, query: &str, parameters: Value) -> Result<Value, String> {
+        let query = guard::prepare_cypher(query)?;
+        let mut body = self.run_cypher(&query, &parameters).await?;
+        body["query"] = json!(query);
+        Ok(body)
+    }
+
+    async fn fraud_segment_value(&self, node_type: &str, external_id: &str) -> (Value, Value) {
+        let node_ref_str = format!("{node_type}:{external_id}");
+        let fraud = async {
+            let body = self.cypher_value(
+                "CALL graph.fraudContext($ref) YIELD flagged, cases, case_count, max_risk_score RETURN flagged, cases, case_count, max_risk_score LIMIT 1",
+                json!({ "ref": node_ref_str }),
+            ).await?;
+            Ok::<Value, String>(first_row(&body))
+        }.await.unwrap_or_else(|e| json!({ "error": e }));
+        let segment = async {
+            let body = self.cypher_value(
+                "CALL graph.segmentContext($ref) YIELD total_tx_count, total_approx_sum, neighbor_count, direct_fraud_score RETURN total_tx_count, total_approx_sum, neighbor_count, direct_fraud_score LIMIT 1",
+                json!({ "ref": format!("{node_type}:{external_id}") }),
+            ).await?;
+            Ok::<Value, String>(first_row(&body))
+        }.await.unwrap_or_else(|e| json!({ "error": e }));
+        (fraud, segment)
+    }
+
+    async fn profile_value(&self, node_type: &str, external_id: &str) -> Result<Value, String> {
+        if !comp::valid_ident(node_type) {
+            return Err("node_type must be an identifier".into());
+        }
+        if external_id.trim().is_empty() {
+            return Err("external_id is required".into());
+        }
+        let server = now_secs();
+        let schema = self.schema_value().await?;
+        let all_edges = schema
+            .get("edge_types")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut edges: Vec<Value> = all_edges
+            .into_iter()
+            .filter(|e| edge_touches(e, node_type))
+            .collect();
+        edges.truncate(comp::MAX_EDGE_TYPES);
+        let mut caveats: Vec<String> = Vec::new();
+        // Breadth: one degree() batch for every touching edge type.
+        let mut breadth = serde_json::Map::new();
+        let mut aliases: Vec<(String, String, String)> = Vec::new(); // alias, edge, direction
+        let mut selects: Vec<String> = Vec::new();
+        for (i, edge) in edges.iter().enumerate() {
+            let name = edge.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !comp::valid_ident(name) {
+                continue;
+            }
+            let dir = edge_direction(edge, node_type);
+            let alias = format!("d{i}");
+            selects.push(format!("degree(n, '{name}', '{dir}') AS {alias}"));
+            aliases.push((alias, name.to_string(), dir.to_string()));
+        }
+        if !selects.is_empty() {
+            let query = format!(
+                "MATCH (n:{node_type} {{external_id: $id}}) RETURN {} LIMIT 1",
+                selects.join(", ")
+            );
+            match self
+                .cypher_value(&query, json!({ "id": external_id }))
+                .await
+            {
+                Ok(body) => {
+                    let row = first_row(&body);
+                    for (alias, name, dir) in &aliases {
+                        breadth.insert(
+                            name.clone(),
+                            json!({
+                                "direction": dir,
+                                "count": row.get(alias).cloned().unwrap_or(json!(0)),
+                                "precision": "exact",
+                            }),
+                        );
+                    }
+                }
+                Err(e) => caveats.push(format!("degree batch failed: {e}")),
+            }
+        }
+        // Recency + histograms per edge.
+        let mut recency = serde_json::Map::new();
+        let mut histograms = serde_json::Map::new();
+        let mut ages = serde_json::Map::new();
+        for edge in &edges {
+            let name = edge
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let dir = edge_direction(edge, node_type);
+            // Recency: point tool is outgoing-only; inbound uses an anchored Cypher probe.
+            let recency_value = if dir == "out" || dir == "both" {
+                match result_json(
+                    self.get_last_neighbor(Parameters(CountArgs {
+                        node_type: node_type.into(),
+                        external_id: external_id.into(),
+                        edge_type: name.clone(),
+                    }))
+                    .await,
+                ) {
+                    Ok(v) => {
+                        if let Some(ls) = v.get("last_seen_secs").and_then(Value::as_u64) {
+                            ages.insert(name.clone(), json!(comp::age_secs(server, ls)));
+                        }
+                        v
+                    }
+                    Err(e) => json!({ "error": e }),
+                }
+            } else {
+                let q = format!("MATCH (n:{node_type} {{external_id: $id}})<-[r:{name}]-(m) RETURN m.external_id AS neighbor, r.last_seen AS last_seen ORDER BY r.last_seen DESC LIMIT 1");
+                match self.cypher_value(&q, json!({ "id": external_id })).await {
+                    Ok(body) => {
+                        let row = first_row(&body);
+                        if let Some(ls) = row.get("last_seen").and_then(Value::as_u64) {
+                            ages.insert(name.clone(), json!(comp::age_secs(server, ls)));
+                            json!({ "found": true, "neighbor": row.get("neighbor"), "last_seen_secs": ls, "server_time_secs": server })
+                        } else {
+                            json!({ "found": false, "server_time_secs": server })
+                        }
+                    }
+                    Err(e) => json!({ "error": e }),
+                }
+            };
+            recency.insert(name.clone(), recency_value);
+            // Histogram: source side only.
+            let is_src = edge.get("from").and_then(Value::as_str) == Some(node_type);
+            let hist_enabled = edge
+                .pointer("/node_histogram/enabled_for_src")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_src && hist_enabled {
+                let hourly = edge
+                    .pointer("/node_histogram/hourly_slots")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let daily = edge
+                    .pointer("/node_histogram/daily_slots")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let mut entry = serde_json::Map::new();
+                if hourly >= 24 {
+                    match result_json(
+                        self.get_histogram(Parameters(HistogramArgs {
+                            node_type: node_type.into(),
+                            external_id: external_id.into(),
+                            edge_type: name.clone(),
+                            window_hours: 24,
+                            window_days: 0,
+                        }))
+                        .await,
+                    ) {
+                        Ok(h) => {
+                            let bins: Vec<u64> = h
+                                .get("bin_counts")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                                .unwrap_or_default();
+                            if comp::histogram_may_be_saturated(&bins) {
+                                caveats.push(format!(
+                                    "{name} 24h histogram has a bin >= 255: total is a lower bound"
+                                ));
+                            }
+                            entry.insert("window_24h".into(), h);
+                        }
+                        Err(e) => {
+                            entry.insert("window_24h".into(), json!({ "error": e }));
+                        }
+                    }
+                }
+                if daily >= 1 {
+                    let days = daily.min(7) as u32;
+                    if let Ok(h) = result_json(
+                        self.get_histogram(Parameters(HistogramArgs {
+                            node_type: node_type.into(),
+                            external_id: external_id.into(),
+                            edge_type: name.clone(),
+                            window_hours: 0,
+                            window_days: days,
+                        }))
+                        .await,
+                    ) {
+                        entry.insert(format!("window_{days}d"), h);
+                    }
+                }
+                if !entry.is_empty() {
+                    histograms.insert(name.clone(), Value::Object(entry));
+                }
+            }
+            if edge
+                .get("minimal_payload")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                caveats.push(format!(
+                    "{name} is static (minimal_payload): no activity/bin reasoning applies"
+                ));
+            }
+        }
+        // Feature vector when enabled.
+        let mut features = json!({ "available": false });
+        let mut fallback_slots: Vec<String> = Vec::new();
+        let feature_enabled = schema
+            .get("feature_schemas")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter().any(|f| {
+                    f.get("node_type").and_then(Value::as_str) == Some(node_type)
+                        && f.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if feature_enabled {
+            match result_json(
+                self.get_feature_vector(Parameters(NodeArgs {
+                    node_type: node_type.into(),
+                    external_id: external_id.into(),
+                }))
+                .await,
+            ) {
+                Ok(fv) => {
+                    if let Some(slots) = fv.get("slots").and_then(Value::as_array) {
+                        for s in slots {
+                            if s.get("used_fallback")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                if let Some(n) = s.get("name").and_then(Value::as_str) {
+                                    fallback_slots.push(n.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if !fallback_slots.is_empty() {
+                        caveats.push("feature slots with used_fallback=true are defaults, not observations (listed in derived)".into());
+                    }
+                    features = fv;
+                }
+                Err(e) => features = json!({ "available": false, "error": e }),
+            }
+        }
+        let (fraud, segment) = self.fraud_segment_value(node_type, external_id).await;
+        if fraud.get("error").is_some() {
+            caveats.push("fraud context unavailable".into());
+        }
+        // Bin labels for each histogram edge.
+        let mut bin_map = serde_json::Map::new();
+        for edge in &edges {
+            let name = edge.get("name").and_then(Value::as_str).unwrap_or_default();
+            if let Some(h24) = histograms.get(name).and_then(|e| e.get("window_24h")) {
+                let bins: Vec<u64> = h24
+                    .get("bin_counts")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                let bounds: Vec<f64> = edge
+                    .get("bin_boundaries")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                    .unwrap_or_default();
+                if !bins.is_empty() {
+                    bin_map.insert(
+                        name.to_string(),
+                        Value::Array(comp::bin_labels(&bins, &bounds)),
+                    );
+                }
+            }
+        }
+        Ok(comp::envelope(
+            "profile_entity",
+            server,
+            json!({ "node_type": node_type, "external_id": external_id }),
+            json!({
+                "breadth": Value::Object(breadth), "recency": Value::Object(recency),
+                "histograms": Value::Object(histograms), "features": features,
+                "fraud": fraud, "segments": segment,
+            }),
+            json!({ "ages_secs": Value::Object(ages), "bin_labels": Value::Object(bin_map), "fallback_slots_ignored": fallback_slots }),
+            caveats,
+            vec![
+                json!({ "source": "degree() cypher batch", "precision": "exact" }),
+                json!({ "source": "get_last_neighbor / inbound last_seen probe", "precision": "exact" }),
+                json!({ "source": "get_histogram (source side)", "precision": "exact unless saturation caveat applies" }),
+                json!({ "source": "graph.fraudContext + graph.segmentContext", "precision": "exact" }),
+            ],
+            vec![
+                "detect_activity_change",
+                "explore_neighborhood",
+                "investigate_relationship",
+                "find_similar",
+            ],
+        ))
+    }
+
     async fn identity(&self, node_id: u64) -> Option<(String, Option<String>)> {
         self.graph
             .graph()
@@ -914,6 +1762,58 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Parse the JSON text body of an inner tool call (composites reuse point tools).
+fn result_json(result: CallToolResult) -> Result<Value, String> {
+    let text = result
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    if result.is_error == Some(true) {
+        return Err(text);
+    }
+    serde_json::from_str(&text).map_err(|e| format!("inner tool returned non-JSON: {e}"))
+}
+
+fn first_row(body: &Value) -> Value {
+    body.get("rows")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .cloned()
+        .unwrap_or(json!({}))
+}
+
+fn find_edge<'a>(schema: &'a Value, name: &str) -> Option<&'a Value> {
+    schema.get("edge_types")?.as_array()?.iter().find(|e| {
+        e.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    })
+}
+
+fn edge_touches(edge: &Value, node_type: &str) -> bool {
+    edge.get("from").and_then(Value::as_str) == Some(node_type)
+        || edge.get("to").and_then(Value::as_str) == Some(node_type)
+}
+
+fn edge_direction(edge: &Value, node_type: &str) -> &'static str {
+    if edge
+        .get("symmetric")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return "both";
+    }
+    let is_src = edge.get("from").and_then(Value::as_str) == Some(node_type);
+    let is_dst = edge.get("to").and_then(Value::as_str) == Some(node_type);
+    match (is_src, is_dst) {
+        (true, true) => "both",
+        (true, false) => "out",
+        _ => "in",
+    }
 }
 
 fn tool_ok(value: Value) -> CallToolResult {
@@ -1141,6 +2041,14 @@ mod handshake {
             "ANALYSIS PLAYBOOK",
             "HOW TO REPORT",
             "MemoryLimitExceeded",
+            "COMPOSITE TOOLS",
+            "profile_entity",
+            "compare_entities",
+            "detect_activity_change",
+            "investigate_relationship",
+            "explore_neighborhood",
+            "Baseline EXCLUDES",
+            "delta_from_median_pct",
         ] {
             assert!(
                 INSTRUCTIONS.contains(required),
@@ -1196,7 +2104,13 @@ mod handshake {
             "create_signal",
             "create_segment",
             "list_segment_members",
+            "profile_entity",
+            "compare_entities",
+            "detect_activity_change",
+            "investigate_relationship",
+            "explore_neighborhood",
         ] {
+            assert_eq!(names.len(), 19, "tool contract drifted: {names:?}");
             assert!(names.contains(&required), "missing tool {required}");
         }
 
