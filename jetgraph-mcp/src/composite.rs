@@ -101,7 +101,16 @@ pub fn activity_may_be_saturated(count: u64, window_secs: u64, tick_secs: u64) -
 }
 
 pub fn histogram_may_be_saturated(bin_counts: &[u64]) -> bool {
-    bin_counts.iter().any(|c| *c >= 255)
+    histogram_may_be_saturated_for_width(bin_counts, "u8")
+}
+
+pub fn histogram_may_be_saturated_for_width(bin_counts: &[u64], counter_width: &str) -> bool {
+    let ceiling = if counter_width.eq_ignore_ascii_case("u16") {
+        u16::MAX as u64
+    } else {
+        u8::MAX as u64
+    };
+    bin_counts.iter().any(|c| *c >= ceiling)
 }
 
 pub fn bin_labels(bin_counts: &[u64], boundaries: &[f64]) -> Vec<Value> {
@@ -228,6 +237,8 @@ mod tests {
         assert!(activity_may_be_saturated(147, 3600, 300)); // 12 ticks, max 84*? -> over
         assert!(!activity_may_be_saturated(1, 3600, 300));
         assert!(histogram_may_be_saturated(&[0, 255, 0]));
+        assert!(!histogram_may_be_saturated_for_width(&[0, 255, 10_000], "u16"));
+        assert!(histogram_may_be_saturated_for_width(&[0, 65_535, 0], "u16"));
         let labels = bin_labels(&[1, 2, 3], &[5.0, 25.0]);
         assert_eq!(labels[0]["range"], "< 5");
         assert_eq!(labels[2]["range"], ">= 25");

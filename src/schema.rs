@@ -133,6 +133,17 @@ impl SchemaClient {
                 enabled_for_dst: true,
                 hourly_slots: 48,
                 daily_slots: 30,
+                fine_tier: Some(schema_proto::HistogramTierConfig {
+                    unit: schema_proto::HistogramUnit::Hour as i32,
+                    slots: 48,
+                    max_range_secs: 48 * 3_600,
+                }),
+                coarse_tier: Some(schema_proto::HistogramTierConfig {
+                    unit: schema_proto::HistogramUnit::Day as i32,
+                    slots: 30,
+                    max_range_secs: 30 * 86_400,
+                }),
+                counter_width: schema_proto::HistogramCounterWidth::U8 as i32,
             })
         } else {
             None
@@ -146,6 +157,7 @@ impl SchemaClient {
             node_histogram,
             activity_bitmap: Some(schema_proto::ActivityBitmapConfig {
                 tick_size_secs: activity_tick_size_secs,
+                align_with_histogram_unit: false,
             }),
             minimal_payload: false,
             bool_property: bool_property_name.unwrap_or("").to_string(),
@@ -153,6 +165,54 @@ impl SchemaClient {
             description: description.to_string(),
             business_meaning: business_meaning.to_string(),
             forward_only: false,
+        };
+        self.register_compact_edge_type_spec(req).await
+    }
+
+    /// Register a compact edge type with an explicit selectable-granularity
+    /// [`EdgeHistogramConfig`] (e.g. `EdgeHistogramConfig::weekly_1y()` or
+    /// `EdgeHistogramConfig::monthly_10y()`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_compact_edge_type_with_histogram(
+        &mut self,
+        name: &str,
+        from_node_type: &str,
+        to_node_type: &str,
+        state_ttl_secs: u64,
+        bin_boundaries: Vec<f32>,
+        tracked_property: &str,
+        histogram: Option<EdgeHistogramConfig>,
+        activity_tick_size_secs: u64,
+        align_activity_with_histogram_unit: bool,
+        bool_property_name: Option<&str>,
+        symmetric: bool,
+        forward_only: bool,
+    ) -> Result<u32, ClientError> {
+        let field_schema = if !bin_boundaries.is_empty() {
+            Some(schema_proto::CompactFieldSchema {
+                bin_boundaries,
+                tracked_property: tracked_property.to_string(),
+            })
+        } else {
+            None
+        };
+        let req = schema_proto::CompactEdgeTypeSpec {
+            name: name.to_string(),
+            from_node_type: from_node_type.to_string(),
+            to_node_type: to_node_type.to_string(),
+            state_ttl_secs,
+            field_schema,
+            node_histogram: histogram.map(|h| h.to_proto()),
+            activity_bitmap: Some(schema_proto::ActivityBitmapConfig {
+                tick_size_secs: activity_tick_size_secs,
+                align_with_histogram_unit: align_activity_with_histogram_unit,
+            }),
+            minimal_payload: false,
+            bool_property: bool_property_name.unwrap_or("").to_string(),
+            symmetric,
+            description: String::new(),
+            business_meaning: String::new(),
+            forward_only,
         };
         self.register_compact_edge_type_spec(req).await
     }
@@ -241,6 +301,7 @@ impl SchemaClient {
             node_histogram: None,
             activity_bitmap: Some(schema_proto::ActivityBitmapConfig {
                 tick_size_secs: 3600,
+                align_with_histogram_unit: false,
             }),
             minimal_payload: true,
             bool_property: String::new(), // static edge types cannot have a bool property
@@ -513,11 +574,47 @@ impl SchemaClient {
                         ),
                         None => (Vec::new(), None),
                     };
-                    let node_histogram = e.node_histogram.map(|h| EdgeHistogramInfo {
-                        enabled_for_src: h.enabled_for_src,
-                        enabled_for_dst: h.enabled_for_dst,
-                        hourly_slots: h.hourly_slots,
-                        daily_slots: h.daily_slots,
+                    let node_histogram = e.node_histogram.map(|h| {
+                        let fine_tier = h
+                            .fine_tier
+                            .as_ref()
+                            .map(|t| {
+                                HistogramTierConfig::new(
+                                    HistogramUnit::from_proto(t.unit),
+                                    t.slots,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                HistogramTierConfig::new(
+                                    HistogramUnit::Hour,
+                                    if h.hourly_slots > 0 { h.hourly_slots } else { 24 },
+                                )
+                            });
+                        let coarse_tier = h
+                            .coarse_tier
+                            .as_ref()
+                            .map(|t| {
+                                HistogramTierConfig::new(
+                                    HistogramUnit::from_proto(t.unit),
+                                    t.slots,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                HistogramTierConfig::new(
+                                    HistogramUnit::Day,
+                                    if h.daily_slots > 0 { h.daily_slots } else { 7 },
+                                )
+                            });
+                        let counter_width = HistogramCounterWidth::from_proto(h.counter_width);
+                        EdgeHistogramInfo {
+                            enabled_for_src: h.enabled_for_src,
+                            enabled_for_dst: h.enabled_for_dst,
+                            hourly_slots: h.hourly_slots,
+                            daily_slots: h.daily_slots,
+                            fine_tier,
+                            coarse_tier,
+                            counter_width,
+                        }
                     });
                     EdgeTypeInfo {
                         id: e.id,
@@ -567,12 +664,229 @@ pub struct PropertyInfo {
     pub value_type: schema_proto::ValueType,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistogramUnit {
+    Hour,
+    Day,
+    Week,
+    Month30d,
+}
+
+impl HistogramUnit {
+    pub const fn slot_secs(self) -> u32 {
+        match self {
+            Self::Hour => 3_600,
+            Self::Day => 86_400,
+            Self::Week => 604_800,
+            Self::Month30d => 2_592_000,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hour => "hour",
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month30d => "month_30d",
+        }
+    }
+
+    pub fn to_proto(self) -> i32 {
+        match self {
+            Self::Hour => schema_proto::HistogramUnit::Hour as i32,
+            Self::Day => schema_proto::HistogramUnit::Day as i32,
+            Self::Week => schema_proto::HistogramUnit::Week as i32,
+            Self::Month30d => schema_proto::HistogramUnit::Month30d as i32,
+        }
+    }
+
+    pub fn from_proto(raw: i32) -> Self {
+        match schema_proto::HistogramUnit::try_from(raw) {
+            Ok(schema_proto::HistogramUnit::Day) => Self::Day,
+            Ok(schema_proto::HistogramUnit::Week) => Self::Week,
+            Ok(schema_proto::HistogramUnit::Month30d) => Self::Month30d,
+            _ => Self::Hour,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistogramCounterWidth {
+    #[default]
+    U8,
+    U16,
+}
+
+impl HistogramCounterWidth {
+    pub const fn bytes_per_slot(self) -> usize {
+        match self {
+            Self::U8 => 8,
+            Self::U16 => 16,
+        }
+    }
+
+    pub const fn max_per_bin(self) -> u32 {
+        match self {
+            Self::U8 => u8::MAX as u32,
+            Self::U16 => u16::MAX as u32,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+        }
+    }
+
+    pub fn to_proto(self) -> i32 {
+        match self {
+            Self::U8 => schema_proto::HistogramCounterWidth::U8 as i32,
+            Self::U16 => schema_proto::HistogramCounterWidth::U16 as i32,
+        }
+    }
+
+    pub fn from_proto(raw: i32) -> Self {
+        match schema_proto::HistogramCounterWidth::try_from(raw) {
+            Ok(schema_proto::HistogramCounterWidth::U16) => Self::U16,
+            _ => Self::U8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistogramTierConfig {
+    pub unit: HistogramUnit,
+    pub slots: u32,
+}
+
+impl HistogramTierConfig {
+    pub const fn new(unit: HistogramUnit, slots: u32) -> Self {
+        Self { unit, slots }
+    }
+
+    pub const fn slot_secs(self) -> u32 {
+        self.unit.slot_secs()
+    }
+
+    pub const fn max_range_secs(self) -> u64 {
+        (self.unit.slot_secs() as u64).saturating_mul(self.slots as u64)
+    }
+
+    pub fn to_proto(self) -> schema_proto::HistogramTierConfig {
+        schema_proto::HistogramTierConfig {
+            unit: self.unit.to_proto(),
+            slots: self.slots,
+            max_range_secs: self.max_range_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeHistogramConfig {
+    pub enabled_for_src: bool,
+    pub enabled_for_dst: bool,
+    pub fine_tier: HistogramTierConfig,
+    pub coarse_tier: HistogramTierConfig,
+    pub counter_width: HistogramCounterWidth,
+}
+
+impl EdgeHistogramConfig {
+    pub const fn with_tiers(
+        enabled_for_src: bool,
+        enabled_for_dst: bool,
+        fine_tier: HistogramTierConfig,
+        coarse_tier: HistogramTierConfig,
+        counter_width: HistogramCounterWidth,
+    ) -> Self {
+        Self {
+            enabled_for_src,
+            enabled_for_dst,
+            fine_tier,
+            coarse_tier,
+            counter_width,
+        }
+    }
+
+    pub const fn hourly_daily(
+        enabled_for_src: bool,
+        enabled_for_dst: bool,
+        hourly_slots: u32,
+        daily_slots: u32,
+    ) -> Self {
+        Self::with_tiers(
+            enabled_for_src,
+            enabled_for_dst,
+            HistogramTierConfig::new(HistogramUnit::Hour, hourly_slots),
+            HistogramTierConfig::new(HistogramUnit::Day, daily_slots),
+            HistogramCounterWidth::U8,
+        )
+    }
+
+    /// 30 daily slots + 52 weekly slots (1 year) with U16 counters (65,535/bin/slot).
+    pub const fn weekly_1y(enabled_for_src: bool, enabled_for_dst: bool) -> Self {
+        Self::with_tiers(
+            enabled_for_src,
+            enabled_for_dst,
+            HistogramTierConfig::new(HistogramUnit::Day, 30),
+            HistogramTierConfig::new(HistogramUnit::Week, 52),
+            HistogramCounterWidth::U16,
+        )
+    }
+
+    /// 52 weekly slots + 120 monthly (30d) slots (~10 years) with U16 counters.
+    pub const fn monthly_10y(enabled_for_src: bool, enabled_for_dst: bool) -> Self {
+        Self::with_tiers(
+            enabled_for_src,
+            enabled_for_dst,
+            HistogramTierConfig::new(HistogramUnit::Week, 52),
+            HistogramTierConfig::new(HistogramUnit::Month30d, 120),
+            HistogramCounterWidth::U16,
+        )
+    }
+
+    pub fn to_proto(&self) -> schema_proto::NodeHistogramConfig {
+        let hourly_slots = if self.fine_tier.unit == HistogramUnit::Hour {
+            self.fine_tier.slots
+        } else {
+            0
+        };
+        let daily_slots = if self.coarse_tier.unit == HistogramUnit::Day {
+            self.coarse_tier.slots
+        } else if self.fine_tier.unit == HistogramUnit::Day {
+            self.fine_tier.slots
+        } else {
+            0
+        };
+        schema_proto::NodeHistogramConfig {
+            enabled_for_src: self.enabled_for_src,
+            enabled_for_dst: self.enabled_for_dst,
+            hourly_slots,
+            daily_slots,
+            fine_tier: Some(self.fine_tier.to_proto()),
+            coarse_tier: Some(self.coarse_tier.to_proto()),
+            counter_width: self.counter_width.to_proto(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EdgeHistogramInfo {
     pub enabled_for_src: bool,
     pub enabled_for_dst: bool,
     pub hourly_slots: u32,
     pub daily_slots: u32,
+    pub fine_tier: HistogramTierConfig,
+    pub coarse_tier: HistogramTierConfig,
+    pub counter_width: HistogramCounterWidth,
+}
+
+impl EdgeHistogramInfo {
+    pub const fn max_horizon_secs(&self) -> u64 {
+        let a = self.fine_tier.max_range_secs();
+        let b = self.coarse_tier.max_range_secs();
+        if a > b { a } else { b }
+    }
 }
 
 #[derive(Debug, Clone)]

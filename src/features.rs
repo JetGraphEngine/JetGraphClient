@@ -40,7 +40,7 @@ impl FeatureClient {
         }
     }
 
-    /// Query node histogram (compact edge type).
+    /// Query node histogram (compact edge type) by hours or days.
     pub async fn query_node_histogram(
         &mut self,
         node: NodeRef,
@@ -54,6 +54,7 @@ impl FeatureClient {
             window_hours,
             window_days,
             include_buckets: false,
+            window_secs: 0,
         };
         let r = self
             .client
@@ -65,6 +66,43 @@ impl FeatureClient {
             total_events: inner.total_events,
             total_counts: inner.totals.map(|t| t.counts).unwrap_or_default(),
             window_covered_secs: inner.window_covered_secs,
+            slot_secs: inner.slot_secs,
+            counter_width: inner.counter_width,
+            buckets: inner.buckets.into_iter().map(|b| b.counts).collect(),
+        })
+    }
+
+    /// Query node histogram for an arbitrary window in seconds (e.g. `52 * 604_800`
+    /// for 52 weeks or `120 * 2_592_000` for 10 years), optionally returning per-slot
+    /// 8-bin buckets newest-first.
+    pub async fn query_node_histogram_secs(
+        &mut self,
+        node: NodeRef,
+        edge_type_name: &str,
+        window_secs: u64,
+        include_buckets: bool,
+    ) -> Result<NodeHistogramResult, ClientError> {
+        let req = features_proto::NodeHistogramQuery {
+            node: Some(node_ref_to_proto(&node)),
+            edge_type_name: edge_type_name.to_string(),
+            window_hours: 0,
+            window_days: 0,
+            include_buckets,
+            window_secs,
+        };
+        let r = self
+            .client
+            .query_node_histogram(req)
+            .await
+            .map_err(ClientError::from)?;
+        let inner = r.into_inner();
+        Ok(NodeHistogramResult {
+            total_events: inner.total_events,
+            total_counts: inner.totals.map(|t| t.counts).unwrap_or_default(),
+            window_covered_secs: inner.window_covered_secs,
+            slot_secs: inner.slot_secs,
+            counter_width: inner.counter_width,
+            buckets: inner.buckets.into_iter().map(|b| b.counts).collect(),
         })
     }
 
@@ -87,6 +125,7 @@ impl FeatureClient {
                 .iter()
                 .map(|n| node_ref_to_proto(n))
                 .collect(),
+            histogram_window_secs: 0,
         };
         let r = self
             .client
@@ -531,6 +570,9 @@ pub struct NodeHistogramResult {
     pub total_events: u32,
     pub total_counts: Vec<u32>,
     pub window_covered_secs: u64,
+    pub slot_secs: u32,
+    pub counter_width: String,
+    pub buckets: Vec<Vec<u32>>,
 }
 
 #[derive(Debug, Clone)]

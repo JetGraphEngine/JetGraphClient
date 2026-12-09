@@ -116,12 +116,15 @@ struct HistogramArgs {
     node_type: String,
     external_id: String,
     edge_type: String,
-    /// Trailing hours. Set this or window_days, not both.
+    /// Trailing hours. Set one of window_hours, window_days, or window_secs.
     #[serde(default)]
     window_hours: u32,
-    /// Trailing days. Set this or window_hours, not both.
+    /// Trailing days. Set one of window_hours, window_days, or window_secs.
     #[serde(default)]
     window_days: u32,
+    /// Arbitrary trailing window in seconds (e.g. 52 weeks = 31449600, 10 years = 311040000).
+    #[serde(default)]
+    window_secs: u64,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -354,6 +357,19 @@ impl Jetgraph {
                         "enabled_for_dst": h.enabled_for_dst,
                         "hourly_slots": h.hourly_slots,
                         "daily_slots": h.daily_slots,
+                        "fine_tier": {
+                            "unit": h.fine_tier.unit.as_str(),
+                            "slots": h.fine_tier.slots,
+                            "slot_secs": h.fine_tier.slot_secs(),
+                            "max_range_secs": h.fine_tier.max_range_secs(),
+                        },
+                        "coarse_tier": {
+                            "unit": h.coarse_tier.unit.as_str(),
+                            "slots": h.coarse_tier.slots,
+                            "slot_secs": h.coarse_tier.slot_secs(),
+                            "max_range_secs": h.coarse_tier.max_range_secs(),
+                        },
+                        "counter_width": h.counter_width.as_str(),
                     })
                 });
                 json!({
@@ -566,33 +582,51 @@ impl Jetgraph {
     }
 
     #[tool(
-        description = "Histogram totals for one source ('from') node on one edge type, across all its counterparties: total_events (a count, never a value sum), bin_counts (8 value buckets from bin_boundaries) and window_covered_secs. Pass window_hours (<= hourly_slots) OR window_days (<= daily_slots), and the same window for every node in a comparison. Zero on a 'to'-only node does not mean no activity. Each bin per slot saturates at 255, so very busy windows are lower bounds. Compare rates, not raw totals, when windows differ."
+        description = "Histogram totals for one source ('from') node on one edge type, across all its counterparties: total_events (a count, never a value sum), bin_counts (8 value buckets from bin_boundaries), window_covered_secs, slot_secs, and counter_width ('u8' saturates at 255/bin/slot, 'u16' at 65535/bin/slot). Pass window_secs (arbitrary multi-year window aligned to fine/coarse tiers), OR window_hours, OR window_days. Zero on a 'to'-only node does not mean no activity. Compare rates, not raw totals, when windows differ."
     )]
     async fn get_histogram(&self, Parameters(args): Parameters<HistogramArgs>) -> CallToolResult {
-        if (args.window_hours == 0 && args.window_days == 0)
-            || (args.window_hours > 0 && args.window_days > 0)
-        {
-            return tool_err("set exactly one of window_hours or window_days");
+        let specified = usize::from(args.window_hours > 0)
+            + usize::from(args.window_days > 0)
+            + usize::from(args.window_secs > 0);
+        if specified != 1 {
+            return tool_err("set exactly one of window_secs, window_hours, or window_days");
         }
-        if args.window_hours > 24 * 60 || args.window_days > 365 {
-            return tool_err("window_hours must be at most 1440 and window_days at most 365");
+        const MAX_WINDOW_SECS: u64 = 4_095u64 * 2_592_000;
+        let requested_secs = if args.window_secs > 0 {
+            args.window_secs
+        } else if args.window_hours > 0 {
+            u64::from(args.window_hours) * 3_600
+        } else {
+            u64::from(args.window_days) * 86_400
+        };
+        if requested_secs > MAX_WINDOW_SECS {
+            return tool_err("requested histogram window exceeds maximum supported horizon");
         }
         let node = match node_ref(&args.node_type, &args.external_id) {
             Ok(node) => node,
             Err(error) => return tool_err(error),
         };
         let mut features = self.graph.features();
-        match features
-            .query_node_histogram(node, &args.edge_type, args.window_hours, args.window_days)
-            .await
-        {
+        let res = if args.window_secs > 0 {
+            features
+                .query_node_histogram_secs(node, &args.edge_type, args.window_secs, false)
+                .await
+        } else {
+            features
+                .query_node_histogram(node, &args.edge_type, args.window_hours, args.window_days)
+                .await
+        };
+        match res {
             Ok(result) => tool_ok(json!({
                 "edge_type": args.edge_type,
                 "window_hours": args.window_hours,
                 "window_days": args.window_days,
+                "window_secs": requested_secs,
                 "total_events": result.total_events,
                 "bin_counts": result.total_counts,
                 "window_covered_secs": result.window_covered_secs,
+                "slot_secs": result.slot_secs,
+                "counter_width": result.counter_width,
                 "server_time_secs": now_secs(),
             })),
             Err(error) => tool_err(error.to_string()),
@@ -820,6 +854,7 @@ impl Jetgraph {
                 edge_type: args.edge_type.clone(),
                 window_hours: args.short_hours,
                 window_days: 0,
+                window_secs: 0,
             }))
             .await,
         );
@@ -830,6 +865,7 @@ impl Jetgraph {
                 edge_type: args.edge_type.clone(),
                 window_hours: 0,
                 window_days: args.baseline_days,
+                window_secs: 0,
             }))
             .await,
         );
@@ -863,9 +899,15 @@ impl Jetgraph {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
-        if comp::histogram_may_be_saturated(&short_bins) {
-            caveats
-                .push("a short-window bin_count is >= 255: total_events is a lower bound".into());
+        let short_cw = short
+            .get("counter_width")
+            .and_then(Value::as_str)
+            .unwrap_or("u8");
+        if comp::histogram_may_be_saturated_for_width(&short_bins, short_cw) {
+            let ceiling = if short_cw.eq_ignore_ascii_case("u16") { 65535 } else { 255 };
+            caveats.push(format!(
+                "a short-window bin_count is >= {ceiling} ({short_cw}): total_events is a lower bound"
+            ));
         }
         caveats.push("baseline excludes the short window: baseline_events = long-window total minus short-window total".into());
         // Feature-vector regularity (distinct active ticks vs volume) when available.
@@ -998,6 +1040,7 @@ impl Jetgraph {
                     edge_type: args.edge_type.clone(),
                     window_hours: wh,
                     window_days: wd,
+                    window_secs: 0,
                 }))
                 .await,
             ) {
@@ -1545,6 +1588,18 @@ impl Jetgraph {
                     .pointer("/node_histogram/daily_slots")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                let fine_max = edge
+                    .pointer("/node_histogram/fine_tier/max_range_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(hourly * 3_600);
+                let coarse_max = edge
+                    .pointer("/node_histogram/coarse_tier/max_range_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(daily * 86_400);
+                let cw = edge
+                    .pointer("/node_histogram/counter_width")
+                    .and_then(Value::as_str)
+                    .unwrap_or("u8");
                 let mut entry = serde_json::Map::new();
                 if hourly >= 24 {
                     match result_json(
@@ -1554,6 +1609,7 @@ impl Jetgraph {
                             edge_type: name.clone(),
                             window_hours: 24,
                             window_days: 0,
+                            window_secs: 0,
                         }))
                         .await,
                     ) {
@@ -1563,9 +1619,10 @@ impl Jetgraph {
                                 .and_then(Value::as_array)
                                 .map(|a| a.iter().filter_map(Value::as_u64).collect())
                                 .unwrap_or_default();
-                            if comp::histogram_may_be_saturated(&bins) {
+                            if comp::histogram_may_be_saturated_for_width(&bins, cw) {
+                                let ceiling = if cw.eq_ignore_ascii_case("u16") { 65535 } else { 255 };
                                 caveats.push(format!(
-                                    "{name} 24h histogram has a bin >= 255: total is a lower bound"
+                                    "{name} 24h histogram has a bin >= {ceiling} ({cw}): total is a lower bound"
                                 ));
                             }
                             entry.insert("window_24h".into(), h);
@@ -1573,6 +1630,31 @@ impl Jetgraph {
                         Err(e) => {
                             entry.insert("window_24h".into(), json!({ "error": e }));
                         }
+                    }
+                } else if fine_max > 0 {
+                    if let Ok(h) = result_json(
+                        self.get_histogram(Parameters(HistogramArgs {
+                            node_type: node_type.into(),
+                            external_id: external_id.into(),
+                            edge_type: name.clone(),
+                            window_hours: 0,
+                            window_days: 0,
+                            window_secs: fine_max,
+                        }))
+                        .await,
+                    ) {
+                        let bins: Vec<u64> = h
+                            .get("bin_counts")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                            .unwrap_or_default();
+                        if comp::histogram_may_be_saturated_for_width(&bins, cw) {
+                            let ceiling = if cw.eq_ignore_ascii_case("u16") { 65535 } else { 255 };
+                            caveats.push(format!(
+                                "{name} fine-tier histogram has a bin >= {ceiling} ({cw}): total is a lower bound"
+                            ));
+                        }
+                        entry.insert("window_fine".into(), h);
                     }
                 }
                 if daily >= 1 {
@@ -1584,10 +1666,25 @@ impl Jetgraph {
                             edge_type: name.clone(),
                             window_hours: 0,
                             window_days: days,
+                            window_secs: 0,
                         }))
                         .await,
                     ) {
                         entry.insert(format!("window_{days}d"), h);
+                    }
+                } else if coarse_max > 0 && coarse_max != fine_max {
+                    if let Ok(h) = result_json(
+                        self.get_histogram(Parameters(HistogramArgs {
+                            node_type: node_type.into(),
+                            external_id: external_id.into(),
+                            edge_type: name.clone(),
+                            window_hours: 0,
+                            window_days: 0,
+                            window_secs: coarse_max,
+                        }))
+                        .await,
+                    ) {
+                        entry.insert("window_coarse".into(), h);
                     }
                 }
                 if !entry.is_empty() {

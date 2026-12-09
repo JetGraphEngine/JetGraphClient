@@ -206,12 +206,14 @@ message ResolveFraudCaseResponse {
 message NodeHistogramQuery {
     NodeRef node            = 1;
     string  edge_type_name  = 2;
-    // Window in hours (uses hourly tier) or days (uses daily tier).
-    // window_hours takes priority if both are set.
+    // Window in hours (uses fine/hourly tier) or days (uses daily/coarse tier).
+    // Priority: window_secs (> 0) > window_hours (> 0) > window_days.
     uint32  window_hours    = 3;
     uint32  window_days     = 4;
     // Whether to return per-slot breakdown (vs aggregated totals only).
     bool    include_buckets = 5;
+    // Generalized arbitrary window in seconds (matched against fine or coarse tier).
+    uint64  window_secs     = 6;
 }
 
 message HistogramBins {
@@ -230,6 +232,10 @@ message NodeHistogramResult {
     repeated HistogramBins buckets = 3;
     // Window actually covered (in seconds).
     uint64        window_covered_secs = 4;
+    // Slot width in seconds of the tier that answered this query.
+    uint32        slot_secs = 5;
+    // Counter width ("u8" or "u16") of the queried histogram store.
+    string        counter_width = 6;
 }
 
 // Combined feature vector for a node — single call for ML scoring.
@@ -244,6 +250,8 @@ message NodeFeatureVectorRequest {
     // Nodes to check for fraud edge (e.g. merchant, device, IP from transaction).
     // If empty, only the primary node is checked.
     repeated NodeRef nodes_to_check_fraud = 5;
+    // Generalized histogram window in seconds (takes priority over hours/days if > 0).
+    uint64 histogram_window_secs = 6;
 }
 
 message EdgeTypeFeatures {

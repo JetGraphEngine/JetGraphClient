@@ -116,7 +116,8 @@ pub use schema::schema_proto::{
     ProfileInputSpec, TransactionFeatureProfileSpec,
 };
 pub use schema::{
-    EdgeHistogramInfo, EdgeTypeInfo, GetSchemaResult, MemoryUsage, NodeTypeInfo, PropertyInfo,
+    EdgeHistogramConfig, EdgeHistogramInfo, EdgeTypeInfo, GetSchemaResult, HistogramCounterWidth,
+    HistogramTierConfig, HistogramUnit, MemoryUsage, NodeTypeInfo, PropertyInfo,
     RemoveEdgeTypeResult, SchemaClient,
 };
 pub use segment::{segment_name_from_edge, EvalContextData, SegmentClient};

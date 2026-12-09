@@ -86,11 +86,15 @@ message CompactEdgeTypeSpec {
     // Why this relationship exists in the business.
     string business_meaning = 13;
     // When true, disables the in-RAM inverse adjacency index (outbound traversals only).
+    // Incompatible with symmetric = true. Defaults to false.
     bool forward_only = 14;
 }
 
 message ActivityBitmapConfig {
     uint64 tick_size_secs = 1;
+    // When true and tick_size_secs == 0, derive tick_size_secs from the edge type's
+    // node_histogram fine_tier unit (falling back to coarse_tier).
+    bool align_with_histogram_unit = 2;
 }
 
 message CompactFieldSchema {
@@ -101,11 +105,37 @@ message CompactFieldSchema {
     string tracked_property = 2;
 }
 
+enum HistogramUnit {
+    HISTOGRAM_UNIT_HOUR      = 0;  // 3,600 s
+    HISTOGRAM_UNIT_DAY       = 1;  // 86,400 s
+    HISTOGRAM_UNIT_WEEK      = 2;  // 604,800 s
+    HISTOGRAM_UNIT_MONTH_30D = 3;  // 2,592,000 s (30 days)
+}
+
+enum HistogramCounterWidth {
+    HISTOGRAM_COUNTER_WIDTH_U8  = 0;  // 8 B/slot (max 255/bin)
+    HISTOGRAM_COUNTER_WIDTH_U16 = 1;  // 16 B/slot (max 65,535/bin)
+}
+
+message HistogramTierConfig {
+    HistogramUnit unit           = 1;
+    // Number of logical slots (a +1 straddle spare is allocated automatically).
+    uint32        slots          = 2;
+    // Alternative to slots: if slots == 0 and max_range_secs > 0, derives
+    // slots = ceil(max_range_secs / unit_secs).
+    uint64        max_range_secs = 3;
+}
+
 message NodeHistogramConfig {
-    bool   enabled_for_src = 1;
-    bool   enabled_for_dst = 2;
-    uint32 hourly_slots    = 3;  // default 48
-    uint32 daily_slots     = 4;  // default 30
+    bool                  enabled_for_src = 1;
+    bool                  enabled_for_dst = 2;
+    // Legacy shorthand (Hour/Day); used when fine_tier / coarse_tier are omitted.
+    uint32                hourly_slots    = 3;
+    uint32                daily_slots     = 4;
+    // Generalized fine/coarse tiers and per-bin counter width (preferred).
+    optional HistogramTierConfig fine_tier     = 5;
+    optional HistogramTierConfig coarse_tier   = 6;
+    HistogramCounterWidth        counter_width = 7;
 }
 
 message PropertySpec {
