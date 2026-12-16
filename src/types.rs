@@ -176,6 +176,8 @@ pub struct EdgeIngestOutcome {
     pub created_new: bool,
     pub payload: Option<UpsertEdgeResult>,
     pub error: Option<String>,
+    /// Non-fatal, e.g. the edge was written but an endpoint does not exist yet.
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone)]

@@ -308,7 +308,7 @@ impl GraphClient {
                     created_new,
                     payload,
                     error,
-                    warning: _,
+                    warning,
                 } = e;
                 let payload = payload.map(|p| {
                     let bins = decode_bins(&p.bins);
@@ -332,6 +332,7 @@ impl GraphClient {
                     created_new,
                     payload,
                     error,
+                    warning,
                 }
             })
             .collect();

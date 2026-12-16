@@ -106,3 +106,8 @@ Derived-metric formulas (the server computes these; never recompute them yoursel
 - Separate observation (what the graph shows) from interpretation (what it may mean). Do not claim causation, intent, or identity from graph structure alone.
 - A missing record, zero count, or empty page is "no live record in JetGraph", not proof of absence in the real world.
 - When data is insufficient (disabled histogram, disabled feature vector, expired TTL, truncated result), say what is missing and which check would settle it.
+
+12. OPTIONAL GRAPH ADMINISTRATION (only when these tools are listed)
+- Use only for requested changes. Inspect get_schema first. create_schema adds new definitions; call finalize_schema before loading. Registration is not atomic: inspect get_schema after any failure.
+- load_nodes ensures nodes by external_id (strings, even for numeric IDs). load_edges uses src_id and dst_id in the edge's from/to order. load_data accepts both arrays and processes nodes first. Send at most 1000 rows total per call. Inspect counts and zero-based errors: successful edge events accumulate, so never replay a whole partially successful batch.
+- reset_graph deletes ALL data, schema and persistent snapshots. Never reset as part of a routine load. Explain the scope, identify the target, and obtain explicit user approval before supplying the confirmation.

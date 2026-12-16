@@ -306,3 +306,56 @@ JETGRAPH_GRPC_URL=http://192.168.1.125:50051 \
 JETGRAPH_HTTP_URL=http://192.168.1.125:8080 \
 JETGRAPH_SEGMENTS_URL=http://192.168.1.125:8081 \
 cargo run --release --manifest-path RustGraphClient/jetgraph-mcp/Cargo.toml -- --listen 0.0.0.0:8090
+
+## Optional MCP graph administration
+
+Set `JETGRAPH_MCP_ENABLE_ADMIN=true` on the embedded engine or standalone MCP process,
+restart it and reconnect the MCP client. This adds six tools to the default 19.
+Enable only on a trusted development endpoint: the setting applies to **every**
+client of that process. Keep `JETGRAPH_GRPC_URL` (schema and ingestion) and
+`JETGRAPH_HTTP_URL` (standalone reset) pointed at the same database. Embedded
+reset always targets the local engine. In HA, use the standalone server with
+both URLs pointed at the gateway; direct replica reset is refused.
+
+1. Inspect `get_schema`. Call `create_schema` with new definitions only, for example:
+
+```json
+{
+  "node_types": [
+    {"name":"Account","external_id":"string"},
+    {"name":"Shop","external_id":"numeric"}
+  ],
+  "edge_types": [{"name":"VISITS","from":"Account","to":"Shop"}],
+  "properties": [
+    {"owner_type_name":"Account","owner_is_node":true,"name":"active","value_type":"bool"}
+  ]
+}
+```
+
+2. Call `finalize_schema` with `{}`. Registration is sequential, not atomic.
+   If it fails, check `get_schema` before continuing.
+3. Call `load_data` with inline JSON, or send just the `nodes` array to `load_nodes`
+   and then just the `edges` array to `load_edges`:
+
+```json
+{
+  "nodes": [
+    {"node_type":"Account","external_id":"a1","properties":{"active":true}},
+    {"node_type":"Shop","external_id":"42"}
+  ],
+  "edges": [{"edge_type":"VISITS","src_id":"a1","dst_id":"42"}]
+}
+```
+
+Each call accepts up to 1,000 rows total, subject to engine limits. Nodes are
+ensured by external ID, not updated. Edge events may include `numeric_value`,
+`event_ts_secs` and `bool_property_value`. A batch can partially succeed.
+Check counts, errors and warnings (zero-based indices). A missing endpoint can
+produce a warning on a successfully written edge. Create the missing node;
+replaying the event can double-count it.
+
+**Destructive reset** is separate and never implicit. `reset_graph` requires
+`{"confirm":"RESET GRAPH"}` after explicit user approval. The engine also
+requires `enable_admin_reset=true` or `ENABLE_ADMIN_RESET=true` for direct reset.
+This clears schema, graph data and persistence files. Leave it disabled when
+only schema registration and loading are needed.

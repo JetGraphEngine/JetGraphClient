@@ -3,10 +3,12 @@
 //! Cursor, or any other MCP host, is the agent. This process only runs tools
 //! against the engine and the segment evaluator.
 
+mod admin;
 mod composite;
 mod guard;
 
 use crate::composite as comp;
+use Jetgraph as McpHost;
 
 use std::time::Duration;
 
@@ -40,6 +42,7 @@ struct Jetgraph {
     segments: SegmentConfigClient,
     http: reqwest::Client,
     cypher_url: String,
+    reset_url: String,
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
 }
@@ -61,9 +64,29 @@ impl Jetgraph {
             segments: SegmentConfigClient::connect(segments),
             http: http_client,
             cypher_url: format!("{}/cypher", http.trim_end_matches('/')),
-            tool_router: Self::tool_router(),
+            reset_url: format!("{}/admin/reset", http.trim_end_matches('/')),
+            tool_router: admin::router(admin::enabled()),
             prompt_router: Self::prompt_router(),
         })
+    }
+
+    async fn perform_reset(&self) -> Result<Value, String> {
+        let response = self
+            .http
+            .post(&self.reset_url)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| format!("Reset outcome unknown; check get_schema: {e}"))?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|e| format!("Reset HTTP {status}: {e}"))?;
+        if !status.is_success() || body["ok"] != true {
+            return Err(format!("Reset HTTP {status}: {body}"));
+        }
+        Ok(body)
     }
 }
 
@@ -2174,7 +2197,8 @@ mod handshake {
     #[tokio::test]
     async fn lists_investigation_tools_and_the_prompt() -> anyhow::Result<()> {
         let (server_transport, client_transport) = tokio::io::duplex(4096);
-        let server = Jetgraph::from_env()?;
+        let mut server = Jetgraph::from_env()?;
+        server.tool_router = super::admin::router(false);
         let instructions = server.get_info().instructions.unwrap_or_default();
         assert!(instructions.contains("business_meaning"));
         assert!(server.get_info().capabilities.prompts.is_some());
@@ -2186,6 +2210,10 @@ mod handshake {
         let client = NopClient.serve(client_transport).await?;
         let tools = client.list_tools(None::<PaginatedRequestParams>).await?;
         let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
+        assert!(client
+            .call_tool(rmcp::model::CallToolRequestParams::new("reset_graph"))
+            .await
+            .is_err());
         for required in [
             "get_schema",
             "get_neighbors",
@@ -2230,6 +2258,64 @@ mod handshake {
 
         client.cancel().await?;
         server_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opt_in_admin_tools_and_reset_confirmation() -> anyhow::Result<()> {
+        use rmcp::model::CallToolRequestParams;
+        use serde_json::json;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = axum::Router::new().route(
+            "/admin/reset",
+            axum::routing::post(move || async move {
+                counter.fetch_add(1, Ordering::Relaxed);
+                axum::Json(json!({"ok":true}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut server = Jetgraph::from_env()?;
+        server.reset_url = format!("http://{}/admin/reset", listener.local_addr()?);
+        server.tool_router = super::admin::router(true);
+        let mock = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (transport, peer) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            server.serve(transport).await?.waiting().await?;
+            anyhow::Ok(())
+        });
+        let client = NopClient.serve(peer).await?;
+        let tools = client.list_tools(None).await?.tools;
+        assert_eq!(tools.len(), 25);
+        for name in [
+            "reset_graph",
+            "create_schema",
+            "finalize_schema",
+            "load_nodes",
+            "load_edges",
+            "load_data",
+        ] {
+            assert!(tools.iter().any(|t| t.name == name), "missing {name}");
+        }
+        let reset = |confirm: &str| {
+            CallToolRequestParams::new("reset_graph")
+                .with_arguments(json!({"confirm":confirm}).as_object().unwrap().clone())
+        };
+        assert_eq!(client.call_tool(reset("no")).await?.is_error, Some(true));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_ne!(
+            client.call_tool(reset("RESET GRAPH")).await?.is_error,
+            Some(true)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        client.cancel().await?;
+        task.await??;
+        mock.abort();
         Ok(())
     }
 

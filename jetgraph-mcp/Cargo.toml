@@ -1,3 +1,6 @@
+# Also build independently when the client is checked out under the engine workspace.
+[workspace]
+
 [package]
 name = "jetgraph-mcp"
 version = "0.1.0"
