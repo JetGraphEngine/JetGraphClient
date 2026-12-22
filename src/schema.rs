@@ -143,7 +143,7 @@ impl SchemaClient {
                     slots: 30,
                     max_range_secs: 30 * 86_400,
                 }),
-                counter_width: schema_proto::HistogramCounterWidth::U8 as i32,
+                counter_width: schema_proto::HistogramCounterWidth::U16 as i32,
             })
         } else {
             None
@@ -808,6 +808,9 @@ impl EdgeHistogramConfig {
         }
     }
 
+    /// Hourly + daily tiers with U16 counters (65,535/bin/slot) by default so
+    /// high-frequency inserts do not silently saturate at 255/bin/slot.
+    /// Call `.with_counter_width(HistogramCounterWidth::U8)` to opt into U8.
     pub const fn hourly_daily(
         enabled_for_src: bool,
         enabled_for_dst: bool,
@@ -819,8 +822,15 @@ impl EdgeHistogramConfig {
             enabled_for_dst,
             HistogramTierConfig::new(HistogramUnit::Hour, hourly_slots),
             HistogramTierConfig::new(HistogramUnit::Day, daily_slots),
-            HistogramCounterWidth::U8,
+            HistogramCounterWidth::U16,
         )
+    }
+
+    /// Override the per-bin counter width (e.g. `HistogramCounterWidth::U8` for
+    /// lower memory footprint when bin counts per slot stay below 255).
+    pub const fn with_counter_width(mut self, counter_width: HistogramCounterWidth) -> Self {
+        self.counter_width = counter_width;
+        self
     }
 
     /// 30 daily slots + 52 weekly slots (1 year) with U16 counters (65,535/bin/slot).
@@ -961,4 +971,26 @@ pub struct MemoryUsage {
     pub breakdown_text: String,
     pub node_count: u64,
     pub compact_pair_count: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hourly_daily_defaults_to_u16_and_allows_u8_override() {
+        let default_cfg = EdgeHistogramConfig::hourly_daily(true, true, 48, 30);
+        assert_eq!(default_cfg.counter_width, HistogramCounterWidth::U16);
+        assert_eq!(
+            default_cfg.to_proto().counter_width,
+            schema_proto::HistogramCounterWidth::U16 as i32
+        );
+
+        let u8_cfg = default_cfg.with_counter_width(HistogramCounterWidth::U8);
+        assert_eq!(u8_cfg.counter_width, HistogramCounterWidth::U8);
+        assert_eq!(
+            u8_cfg.to_proto().counter_width,
+            schema_proto::HistogramCounterWidth::U8 as i32
+        );
+    }
 }
