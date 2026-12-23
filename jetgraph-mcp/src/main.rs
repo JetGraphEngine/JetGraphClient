@@ -6,8 +6,10 @@
 mod admin;
 mod composite;
 mod guard;
+mod query_builder;
 
 use crate::composite as comp;
+use crate::query_builder as qb;
 use Jetgraph as McpHost;
 
 use std::time::Duration;
@@ -413,6 +415,11 @@ impl Jetgraph {
                     "node_histogram": node_histogram,
                     "pair_count": edge.pair_count,
                     "src_node_count": edge.src_node_count,
+                    "avg_out_degree": if edge.src_node_count > 0 {
+                        (edge.pair_count as f64) / (edge.src_node_count as f64)
+                    } else {
+                        0.0
+                    },
                     "properties": props,
                 })
             })
@@ -442,14 +449,23 @@ impl Jetgraph {
             .iter()
             .map(|profile| json!({ "name": profile.name, "version": profile.version }))
             .collect();
-        tool_ok(json!({
+        let raw_payload = json!({
             "schema_version": schema.schema_version,
             "max_result_bytes": schema.max_result_bytes,
             "node_types": node_types,
             "edge_types": edge_types,
             "feature_schemas": feature_schemas,
             "transaction_profiles": profiles,
-        }))
+        });
+        let sp = qb::SchemaProfile::from_schema_json(&raw_payload);
+        let mut enriched = raw_payload;
+        enriched["scale_tier"] = json!(sp.scale_tier);
+        enriched["big_data_mode"] = json!(sp.big_data_mode);
+        enriched["total_nodes"] = json!(sp.total_nodes);
+        enriched["total_pairs"] = json!(sp.total_pairs);
+        enriched["indexed_fields"] = json!(["external_id", "id(n)"]);
+        enriched["limits"] = sp.limits_json();
+        tool_ok(enriched)
     }
 
     #[tool(
@@ -785,11 +801,22 @@ impl Jetgraph {
             return tool_err("external_ids must contain between 2 and 20 ids");
         }
         let server = now_secs();
+        let schema = match self.schema_value().await {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        };
+        let batched_breadth = self
+            .batch_entity_breadth(&schema, &args.node_type, &args.external_ids)
+            .await;
         let mut rows = Vec::new();
         let mut totals: Vec<f64> = Vec::new();
         let mut caveats: Vec<String> = Vec::new();
         for id in &args.external_ids {
-            match self.profile_value(&args.node_type, id).await {
+            let precomputed = batched_breadth.as_ref().ok().and_then(|m| m.get(id).cloned());
+            match self
+                .profile_value_with_schema(&schema, &args.node_type, id, precomputed)
+                .await
+            {
                 Ok(profile) => {
                     let breadth = profile
                         .pointer("/data/breadth")
@@ -1138,6 +1165,7 @@ impl Jetgraph {
             })
             .collect();
         edges.truncate(comp::MAX_EDGE_TYPES);
+        let sp = qb::SchemaProfile::from_schema_json(&schema);
         let mut sections = serde_json::Map::new();
         let mut caveats = vec!["top counterparties are ranked per edge type by tx_count for this anchored node; approx_sum is approximate".to_string()];
         for edge in &edges {
@@ -1153,39 +1181,53 @@ impl Jetgraph {
                 .get("symmetric")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let is_src = edge.get("from").and_then(Value::as_str) == Some(args.node_type.as_str());
+            let forward_only = edge
+                .get("forward_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let from_type = edge.get("from").and_then(Value::as_str).unwrap_or_default();
+            let to_type = edge.get("to").and_then(Value::as_str).unwrap_or_default();
+            let is_src = from_type == args.node_type.as_str();
+            let bipartite = from_type != to_type;
+
+            if forward_only && !is_src {
+                caveats.push(format!(
+                    "{name} is forward_only=true: inbound traversal from {} is unavailable",
+                    args.node_type
+                ));
+                sections.insert(
+                    name,
+                    json!({ "skipped": true, "reason": "forward_only edge has no inverse index" }),
+                );
+                continue;
+            }
+
             let (pattern, other_type) = if symmetric {
+                let other = if to_type.is_empty() { args.node_type.as_str() } else { to_type };
                 (
                     format!(
-                        "(n:{nt} {{external_id: $id}})-[r:{name}]-(m)",
+                        "(n:{nt} {{external_id: $id}})-[r:{name}]-(m:{other})",
                         nt = args.node_type
                     ),
-                    edge.get("to")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&args.node_type)
-                        .to_string(),
+                    other.to_string(),
                 )
             } else if is_src {
+                let other = if to_type.is_empty() { args.node_type.as_str() } else { to_type };
                 (
                     format!(
-                        "(n:{nt} {{external_id: $id}})-[r:{name}]->(m)",
+                        "(n:{nt} {{external_id: $id}})-[r:{name}]->(m:{other})",
                         nt = args.node_type
                     ),
-                    edge.get("to")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
+                    other.to_string(),
                 )
             } else {
+                let other = if from_type.is_empty() { args.node_type.as_str() } else { from_type };
                 (
                     format!(
-                        "(n:{nt} {{external_id: $id}})<-[r:{name}]-(m)",
+                        "(n:{nt} {{external_id: $id}})<-[r:{name}]-(m:{other})",
                         nt = args.node_type
                     ),
-                    edge.get("from")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
+                    other.to_string(),
                 )
             };
             let query = format!("MATCH {pattern} RETURN m.external_id AS counterparty, r.tx_count AS events, r.approx_sum AS amount, r.last_seen AS last_seen ORDER BY events DESC LIMIT {k}");
@@ -1207,30 +1249,77 @@ impl Jetgraph {
                 Err(e) => json!({ "error": e }),
             };
             if args.hops == 2 && section.get("error").is_none() {
-                let hop2_pattern = if symmetric {
-                    format!(
-                        "(n:{nt} {{external_id: $id}})-[r1:{name}]-(m)-[r2:{name}]-(x)",
-                        nt = args.node_type
-                    )
-                } else if is_src {
-                    format!(
-                        "(n:{nt} {{external_id: $id}})-[r1:{name}]->(m)-[r2:{name}]->(x)",
-                        nt = args.node_type
-                    )
+                if forward_only && (bipartite || !is_src) {
+                    caveats.push(format!(
+                        "{name} is forward_only=true: 2-hop shared-counterparty traversal requires an inverse index"
+                    ));
+                    section["second_hop"] = json!({
+                        "skipped": true,
+                        "reason": "forward_only edge has no inverse index for 2-hop traversal"
+                    });
                 } else {
-                    format!(
-                        "(n:{nt} {{external_id: $id}})<-[r1:{name}]-(m)<-[r2:{name}]-(x)",
-                        nt = args.node_type
-                    )
-                };
-                let q2 = format!("MATCH {hop2_pattern} WHERE x.external_id <> $id RETURN x.external_id AS counterparty, count(m) AS via_count, sum(r2.tx_count) AS events ORDER BY via_count DESC LIMIT {k}");
-                section["second_hop"] = match self
-                    .cypher_value(&q2, json!({ "id": args.external_id }))
-                    .await
-                {
-                    Ok(body) => body.get("rows").cloned().unwrap_or(json!([])),
-                    Err(e) => json!({ "error": e }),
-                };
+                    let live_deg = self
+                        .graph
+                        .graph()
+                        .get_neighbor_count(
+                            NodeRef::external(&args.node_type, &args.external_id),
+                            &name,
+                        )
+                        .await
+                        .ok()
+                        .map(|(c, _)| c)
+                        .unwrap_or(0);
+                    let hop2_avg = sp
+                        .edge(&name)
+                        .map(|es| {
+                            if bipartite {
+                                if is_src { es.avg_in_degree.max(1.0) } else { es.avg_out_degree.max(1.0) }
+                            } else if is_src {
+                                es.avg_out_degree.max(1.0)
+                            } else {
+                                es.avg_in_degree.max(1.0)
+                            }
+                        })
+                        .unwrap_or(1.0);
+                    let est = ((live_deg as f64) * hop2_avg).ceil() as u64;
+                    let bound_hop1 = est > qb::SAFE_TWO_HOP_BUDGET || live_deg > 500;
+                    if bound_hop1 {
+                        caveats.push(format!(
+                            "{name} 2-hop bounded to top-50 intermediates (anchor degree={live_deg}, est 2-hop={est}); use find_similar for full overlap"
+                        ));
+                    }
+                    let (hop1_rel, hop2_rel) = if symmetric {
+                        (format!("-[r1:{name}]-"), format!("-[r2:{name}]-"))
+                    } else if bipartite {
+                        if is_src {
+                            (format!("-[r1:{name}]->"), format!("<-[r2:{name}]-"))
+                        } else {
+                            (format!("<-[r1:{name}]-"), format!("-[r2:{name}]->"))
+                        }
+                    } else if is_src {
+                        (format!("-[r1:{name}]->"), format!("-[r2:{name}]->"))
+                    } else {
+                        (format!("<-[r1:{name}]-"), format!("<-[r2:{name}]-"))
+                    };
+                    let q2 = if bound_hop1 {
+                        format!(
+                            "MATCH (n:{nt} {{external_id: $id}}){hop1_rel}(m:{other_type}) WITH n, m ORDER BY r1.tx_count DESC LIMIT 50 MATCH (m){hop2_rel}(x:{nt}) WHERE id(x) <> id(n) RETURN x.external_id AS counterparty, count(m) AS via_count, sum(r2.tx_count) AS events ORDER BY via_count DESC LIMIT {k}",
+                            nt = args.node_type
+                        )
+                    } else {
+                        format!(
+                            "MATCH (n:{nt} {{external_id: $id}}){hop1_rel}(m:{other_type}){hop2_rel}(x:{nt}) WHERE id(x) <> id(n) RETURN x.external_id AS counterparty, count(m) AS via_count, sum(r2.tx_count) AS events ORDER BY via_count DESC LIMIT {k}",
+                            nt = args.node_type
+                        )
+                    };
+                    section["second_hop"] = match self
+                        .cypher_value(&q2, json!({ "id": args.external_id }))
+                        .await
+                    {
+                        Ok(body) => body.get("rows").cloned().unwrap_or(json!([])),
+                        Err(e) => json!({ "error": e }),
+                    };
+                }
             }
             if edge
                 .get("minimal_payload")
@@ -1258,12 +1347,62 @@ impl Jetgraph {
     }
 
     #[tool(
-        description = "One read-only Cypher statement for a pattern the other tools do not express. CREATE, MERGE, DELETE, SET, REMOVE, and DROP are rejected. LIMIT above 100 is rejected; a missing LIMIT becomes 100. Use degree(n, 'EDGE', 'out'|'in'|'both') for O(1) multi-edge or funnel pair counts across nodes without scanning edges; never chain independent OPTIONAL MATCH fan-outs on a hub (bind (e, h) once, then OPTIONAL MATCH (e)-[r2:EDGE2]->(h)); and for unanchored rankings keep RETURN <key>, <agg> ORDER BY <agg> DESC LIMIT k in one single block (never stage an unanchored aggregation before WITH)."
+        description = "SMART QUERY BUILDER (preferred over hand-written Cypher on large/10M+ graphs): compiles a structured analytical intent into graph-aware, indexed, bounded Cypher using live node/edge cardinality, forward_only flags, and O(1) anchor degrees. Intents: 'batch_degrees', 'top_entities', 'top_neighbors', 'shared_neighbors', 'cohort_funnel'. Pass dry_run=true to preview the generated Cypher and EXPLAIN cost analysis without executing."
     )]
-    async fn cypher_read(&self, Parameters(args): Parameters<CypherArgs>) -> CallToolResult {
-        let query = match guard::prepare_cypher(&args.query) {
-            Ok(query) => query,
-            Err(error) => return tool_err(error),
+    async fn smart_query(&self, Parameters(args): Parameters<qb::SmartQueryArgs>) -> CallToolResult {
+        let schema = match self.schema_value().await {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        };
+        let sp = qb::SchemaProfile::from_schema_json(&schema);
+        let anchor_deg = match (&args.external_id, &args.edge_type) {
+            (Some(ext), Some(edge)) if !ext.trim().is_empty() => self
+                .graph
+                .graph()
+                .get_neighbor_count(NodeRef::external(&args.node_type, ext), edge)
+                .await
+                .ok()
+                .map(|(c, _)| c),
+            _ => None,
+        };
+        let built = match qb::build_smart_query(&sp, &args, anchor_deg) {
+            Ok(b) => b,
+            Err(e) => return tool_err(e),
+        };
+        if args.dry_run {
+            let analysis = self
+                .analyze_cypher_remote(&sp, &built.query, &built.parameters)
+                .await
+                .ok();
+            return tool_ok(json!({
+                "dry_run": true,
+                "intent": built.intent,
+                "strategy": built.strategy,
+                "query": built.query,
+                "parameters": built.parameters,
+                "caveats": built.caveats,
+                "analysis": analysis,
+            }));
+        }
+        match self.cypher_value(&built.query, built.parameters.clone()).await {
+            Ok(mut body) => {
+                body["intent"] = json!(built.intent);
+                body["strategy"] = json!(built.strategy);
+                body["caveats"] = json!(built.caveats);
+                tool_ok(body)
+            }
+            Err(error) => tool_err(error),
+        }
+    }
+
+    #[tool(
+        description = "Dry-run Cypher plan & cost estimator (executes ZERO scans): runs server EXPLAIN and evaluates plan steps against live graph cardinality from get_schema, returning scale_tier, big_data_mode, would_block, risk_level, plan_steps, findings, and rewritten Cypher suggestions."
+    )]
+    async fn explain_cypher(&self, Parameters(args): Parameters<CypherArgs>) -> CallToolResult {
+        let inner = qb::strip_leading_explain(&args.query);
+        let prepared = match guard::prepare_cypher(inner) {
+            Ok(q) => q,
+            Err(e) => return tool_err(e),
         };
         let parameters = if args.parameters.is_null() {
             json!({})
@@ -1272,14 +1411,30 @@ impl Jetgraph {
         } else {
             return tool_err("parameters must be an object");
         };
-        match self.run_cypher(&query, &parameters).await {
-            Ok(body) => tool_ok(json!({
-                "query": query,
-                "columns": body.get("columns").cloned().unwrap_or(Value::Null),
-                "rows": body.get("rows").cloned().unwrap_or(Value::Null),
-                "elapsed_us": body.get("elapsed_us").cloned().unwrap_or(Value::Null),
-                "truncated": body.get("truncated").cloned().unwrap_or(Value::Bool(false)),
-            })),
+        let schema = match self.schema_value().await {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        };
+        let sp = qb::SchemaProfile::from_schema_json(&schema);
+        match self.analyze_cypher_remote(&sp, &prepared, &parameters).await {
+            Ok(analysis) => tool_ok(json!(analysis)),
+            Err(e) => tool_err(e),
+        }
+    }
+
+    #[tool(
+        description = "One read-only Cypher statement for a pattern the other tools (including smart_query) do not express. Guarded by the Graph-Aware Query Cost Guard: CREATE/MERGE/DELETE/SET/REMOVE/DROP are rejected; LIMIT is 1..=100; IN/UNWIND lists are capped at 100 when expanding/joining and 500 for pure lookups/degree(); and in big_data_mode (>=1M nodes or pairs) unindexed full scans, Cartesian joins, non-fast-path correlated EXISTS, unbounded OPTIONAL MATCH, and non-streaming WITH aggregations are auto-blocked with rewritten Cypher suggestions. Prefer smart_query or explain_cypher first on large graphs."
+    )]
+    async fn cypher_read(&self, Parameters(args): Parameters<CypherArgs>) -> CallToolResult {
+        let parameters = if args.parameters.is_null() {
+            json!({})
+        } else if args.parameters.is_object() {
+            args.parameters
+        } else {
+            return tool_err("parameters must be an object");
+        };
+        match self.cypher_value(&args.query, parameters).await {
+            Ok(body) => tool_ok(body),
             Err(error) => tool_err(error),
         }
     }
@@ -1466,10 +1621,57 @@ impl Jetgraph {
         result_json(self.get_schema().await)
     }
 
+    async fn analyze_cypher_remote(
+        &self,
+        profile: &qb::SchemaProfile,
+        query: &str,
+        parameters: &Value,
+    ) -> Result<qb::QueryAnalysis, String> {
+        // Fast local check first (blocks oversized IN/UNWIND lists before even hitting HTTP).
+        let pre = qb::analyze_with_explain(profile, query, parameters, &[]);
+        if pre.would_block {
+            return Ok(pre);
+        }
+        let explain_query = format!("EXPLAIN {query}");
+        let explain_rows = match self.run_cypher(&explain_query, parameters).await {
+            Ok(body) => body
+                .get("rows")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(e) => return Err(e),
+        };
+        Ok(qb::analyze_with_explain(
+            profile,
+            query,
+            parameters,
+            &explain_rows,
+        ))
+    }
+
     async fn cypher_value(&self, query: &str, parameters: Value) -> Result<Value, String> {
         let query = guard::prepare_cypher(query)?;
+        let cost_summary = if let Ok(schema) = self.schema_value().await {
+            let sp = qb::SchemaProfile::from_schema_json(&schema);
+            let analysis = self.analyze_cypher_remote(&sp, &query, &parameters).await?;
+            if analysis.would_block {
+                return Err(analysis.block_error_json());
+            }
+            Some(analysis.compact_summary())
+        } else {
+            // Still enforce IN/UNWIND ceilings even if get_schema is unavailable.
+            let empty = qb::SchemaProfile::from_schema_json(&json!({}));
+            let pre = qb::analyze_with_explain(&empty, &query, &parameters, &[]);
+            if pre.would_block {
+                return Err(pre.block_error_json());
+            }
+            None
+        };
         let mut body = self.run_cypher(&query, &parameters).await?;
         body["query"] = json!(query);
+        if let Some(summary) = cost_summary {
+            body["cost_summary"] = summary;
+        }
         Ok(body)
     }
 
@@ -1492,7 +1694,92 @@ impl Jetgraph {
         (fraud, segment)
     }
 
+    async fn batch_entity_breadth(
+        &self,
+        schema: &Value,
+        node_type: &str,
+        external_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, serde_json::Map<String, Value>>, String> {
+        if !comp::valid_ident(node_type) || external_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let all_edges = schema
+            .get("edge_types")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut edges: Vec<Value> = all_edges
+            .into_iter()
+            .filter(|e| edge_touches(e, node_type))
+            .collect();
+        edges.truncate(comp::MAX_EDGE_TYPES);
+
+        let mut aliases: Vec<(String, String, String)> = Vec::new();
+        let mut selects: Vec<String> = vec!["n.external_id AS _ext_id".to_string()];
+        for (i, edge) in edges.iter().enumerate() {
+            let name = edge.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !comp::valid_ident(name) {
+                continue;
+            }
+            let dir = edge_direction(edge, node_type);
+            let forward_only = edge
+                .get("forward_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if forward_only && dir != "out" {
+                continue;
+            }
+            let alias = format!("d{i}");
+            selects.push(format!("degree(n, '{name}', '{dir}') AS {alias}"));
+            aliases.push((alias, name.to_string(), dir.to_string()));
+        }
+        if aliases.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let lim = external_ids.len().min(100);
+        let query = format!(
+            "MATCH (n:{node_type}) WHERE n.external_id IN $ids RETURN {} LIMIT {lim}",
+            selects.join(", ")
+        );
+        let body = self
+            .cypher_value(&query, json!({ "ids": external_ids }))
+            .await?;
+        let mut by_id = std::collections::HashMap::new();
+        if let Some(rows) = body.get("rows").and_then(Value::as_array) {
+            for row in rows {
+                let Some(ext_id) = row.get("_ext_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut map = serde_json::Map::new();
+                for (alias, name, dir) in &aliases {
+                    map.insert(
+                        name.clone(),
+                        json!({
+                            "direction": dir,
+                            "count": row.get(alias).cloned().unwrap_or(json!(0)),
+                            "precision": "exact",
+                        }),
+                    );
+                }
+                by_id.insert(ext_id.to_string(), map);
+            }
+        }
+        Ok(by_id)
+    }
+
     async fn profile_value(&self, node_type: &str, external_id: &str) -> Result<Value, String> {
+        let schema = self.schema_value().await?;
+        self.profile_value_with_schema(&schema, node_type, external_id, None)
+            .await
+    }
+
+    async fn profile_value_with_schema(
+        &self,
+        schema: &Value,
+        node_type: &str,
+        external_id: &str,
+        precomputed_breadth: Option<serde_json::Map<String, Value>>,
+    ) -> Result<Value, String> {
         if !comp::valid_ident(node_type) {
             return Err("node_type must be an identifier".into());
         }
@@ -1500,7 +1787,6 @@ impl Jetgraph {
             return Err("external_id is required".into());
         }
         let server = now_secs();
-        let schema = self.schema_value().await?;
         let all_edges = schema
             .get("edge_types")
             .and_then(Value::as_array)
@@ -1512,45 +1798,61 @@ impl Jetgraph {
             .collect();
         edges.truncate(comp::MAX_EDGE_TYPES);
         let mut caveats: Vec<String> = Vec::new();
-        // Breadth: one degree() batch for every touching edge type.
-        let mut breadth = serde_json::Map::new();
-        let mut aliases: Vec<(String, String, String)> = Vec::new(); // alias, edge, direction
-        let mut selects: Vec<String> = Vec::new();
-        for (i, edge) in edges.iter().enumerate() {
-            let name = edge.get("name").and_then(Value::as_str).unwrap_or_default();
-            if !comp::valid_ident(name) {
-                continue;
-            }
-            let dir = edge_direction(edge, node_type);
-            let alias = format!("d{i}");
-            selects.push(format!("degree(n, '{name}', '{dir}') AS {alias}"));
-            aliases.push((alias, name.to_string(), dir.to_string()));
-        }
-        if !selects.is_empty() {
-            let query = format!(
-                "MATCH (n:{node_type} {{external_id: $id}}) RETURN {} LIMIT 1",
-                selects.join(", ")
-            );
-            match self
-                .cypher_value(&query, json!({ "id": external_id }))
-                .await
-            {
-                Ok(body) => {
-                    let row = first_row(&body);
-                    for (alias, name, dir) in &aliases {
-                        breadth.insert(
-                            name.clone(),
-                            json!({
-                                "direction": dir,
-                                "count": row.get(alias).cloned().unwrap_or(json!(0)),
-                                "precision": "exact",
-                            }),
-                        );
+        // Breadth: one degree() batch for every touching edge type (skip forward_only inbound).
+        let breadth = match precomputed_breadth {
+            Some(map) => map,
+            None => {
+                let mut map = serde_json::Map::new();
+                let mut aliases: Vec<(String, String, String)> = Vec::new();
+                let mut selects: Vec<String> = Vec::new();
+                for (i, edge) in edges.iter().enumerate() {
+                    let name = edge.get("name").and_then(Value::as_str).unwrap_or_default();
+                    if !comp::valid_ident(name) {
+                        continue;
+                    }
+                    let dir = edge_direction(edge, node_type);
+                    let forward_only = edge
+                        .get("forward_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if forward_only && dir != "out" {
+                        caveats.push(format!(
+                            "{name} is forward_only=true: inbound degree() is unavailable"
+                        ));
+                        continue;
+                    }
+                    let alias = format!("d{i}");
+                    selects.push(format!("degree(n, '{name}', '{dir}') AS {alias}"));
+                    aliases.push((alias, name.to_string(), dir.to_string()));
+                }
+                if !selects.is_empty() {
+                    let query = format!(
+                        "MATCH (n:{node_type} {{external_id: $id}}) RETURN {} LIMIT 1",
+                        selects.join(", ")
+                    );
+                    match self
+                        .cypher_value(&query, json!({ "id": external_id }))
+                        .await
+                    {
+                        Ok(body) => {
+                            let row = first_row(&body);
+                            for (alias, name, dir) in &aliases {
+                                map.insert(
+                                    name.clone(),
+                                    json!({
+                                        "direction": dir,
+                                        "count": row.get(alias).cloned().unwrap_or(json!(0)),
+                                        "precision": "exact",
+                                    }),
+                                );
+                            }
+                        }
+                        Err(e) => caveats.push(format!("degree batch failed: {e}")),
                     }
                 }
-                Err(e) => caveats.push(format!("degree batch failed: {e}")),
+                map
             }
-        }
+        };
         // Recency + histograms per edge.
         let mut recency = serde_json::Map::new();
         let mut histograms = serde_json::Map::new();
@@ -1562,8 +1864,18 @@ impl Jetgraph {
                 .unwrap_or_default()
                 .to_string();
             let dir = edge_direction(edge, node_type);
-            // Recency: point tool is outgoing-only; inbound uses an anchored Cypher probe.
-            let recency_value = if dir == "out" || dir == "both" {
+            let forward_only = edge
+                .get("forward_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            // Recency: point tool is outgoing-only; inbound uses an anchored Cypher probe (unless forward_only).
+            let recency_value = if forward_only && dir != "out" {
+                json!({
+                    "skipped": true,
+                    "reason": "forward_only edge has no inverse index for inbound recency",
+                    "server_time_secs": server,
+                })
+            } else if dir == "out" || dir == "both" {
                 match result_json(
                     self.get_last_neighbor(Parameters(CountArgs {
                         node_type: node_type.into(),
@@ -1581,7 +1893,13 @@ impl Jetgraph {
                     Err(e) => json!({ "error": e }),
                 }
             } else {
-                let q = format!("MATCH (n:{node_type} {{external_id: $id}})<-[r:{name}]-(m) RETURN m.external_id AS neighbor, r.last_seen AS last_seen ORDER BY r.last_seen DESC LIMIT 1");
+                let from_type = edge.get("from").and_then(Value::as_str).unwrap_or_default();
+                let m_pat = if comp::valid_ident(from_type) {
+                    format!("(m:{from_type})")
+                } else {
+                    "(m)".to_string()
+                };
+                let q = format!("MATCH (n:{node_type} {{external_id: $id}})<-[r:{name}]-{m_pat} RETURN m.external_id AS neighbor, r.last_seen AS last_seen ORDER BY r.last_seen DESC LIMIT 1");
                 match self.cypher_value(&q, json!({ "id": external_id })).await {
                     Ok(body) => {
                         let row = first_row(&body);
@@ -2223,6 +2541,8 @@ mod handshake {
             "get_histogram",
             "get_feature_vector",
             "find_similar",
+            "smart_query",
+            "explain_cypher",
             "cypher_read",
             "list_signals",
             "list_segments",
@@ -2235,7 +2555,7 @@ mod handshake {
             "investigate_relationship",
             "explore_neighborhood",
         ] {
-            assert_eq!(names.len(), 19, "tool contract drifted: {names:?}");
+            assert_eq!(names.len(), 21, "tool contract drifted: {names:?}");
             assert!(names.contains(&required), "missing tool {required}");
         }
 
@@ -2291,7 +2611,7 @@ mod handshake {
         });
         let client = NopClient.serve(peer).await?;
         let tools = client.list_tools(None).await?.tools;
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 27);
         for name in [
             "reset_graph",
             "create_schema",
