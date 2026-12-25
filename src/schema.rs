@@ -616,6 +616,12 @@ impl SchemaClient {
                             counter_width,
                         }
                     });
+                    let has_inverse = e.has_inverse.unwrap_or_else(|| {
+                        !e.forward_only
+                            && (!e.minimal_payload
+                                || e.is_symmetric
+                                || e.name.trim().eq_ignore_ascii_case("MEMBER_OF"))
+                    });
                     EdgeTypeInfo {
                         id: e.id,
                         name: e.name,
@@ -630,6 +636,7 @@ impl SchemaClient {
                         },
                         is_symmetric: e.is_symmetric,
                         forward_only: e.forward_only,
+                        has_inverse,
                         description: e.description,
                         business_meaning: e.business_meaning,
                         minimal_payload: e.minimal_payload,
@@ -931,6 +938,11 @@ pub struct EdgeTypeInfo {
     pub is_symmetric: bool,
     /// True when registered with `forward_only = true` (no inverse index).
     pub forward_only: bool,
+    /// True when this edge type maintains an inverse adjacency index for
+    /// inbound (`<-[:EDGE]-`), undirected (`-[:EDGE]-`), and `degree(..., 'in'|'both')`
+    /// queries. False when `forward_only = true` OR `minimal_payload = true`
+    /// with `is_symmetric = false` (except `MEMBER_OF`).
+    pub has_inverse: bool,
     /// Plain-language description. Empty when none was written.
     pub description: String,
     /// Why this relationship exists in the business. Empty when none was written.

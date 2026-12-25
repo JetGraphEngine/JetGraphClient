@@ -197,6 +197,11 @@ message EdgeTypeInfo {
     uint64 src_node_count = 15;
     // True when registered with forward_only = true (no inverse index).
     bool forward_only     = 16;
+    // True when this edge type maintains an in-RAM inverse adjacency index for
+    // inbound (<-[:EDGE]-), undirected (-[:EDGE]-), and degree(..., 'in'|'both')
+    // queries. False when forward_only=true OR minimal_payload=true with
+    // is_symmetric=false (except MEMBER_OF).
+    optional bool has_inverse = 17;
 }
 
 message PropertyInfo {

@@ -63,6 +63,7 @@ pub struct EdgeStats {
     pub avg_out_degree: f64,
     pub avg_in_degree: f64,
     pub forward_only: bool,
+    pub has_inverse: bool,
     pub symmetric: bool,
     pub minimal_payload: bool,
     pub has_tracked_property: bool,
@@ -137,6 +138,24 @@ impl SchemaProfile {
                     .get("bool_property")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty());
+                let forward_only = e
+                    .get("forward_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let symmetric = e.get("symmetric").and_then(Value::as_bool).unwrap_or(false);
+                let minimal_payload = e
+                    .get("minimal_payload")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_inverse = e
+                    .get("has_inverse")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| {
+                        !forward_only
+                            && (!minimal_payload
+                                || symmetric
+                                || name.trim().eq_ignore_ascii_case("MEMBER_OF"))
+                    });
                 edges.insert(
                     name.to_ascii_lowercase(),
                     EdgeStats {
@@ -147,15 +166,10 @@ impl SchemaProfile {
                         src_node_count,
                         avg_out_degree: avg_out,
                         avg_in_degree: avg_in,
-                        forward_only: e
-                            .get("forward_only")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        symmetric: e.get("symmetric").and_then(Value::as_bool).unwrap_or(false),
-                        minimal_payload: e
-                            .get("minimal_payload")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                        forward_only,
+                        has_inverse,
+                        symmetric,
+                        minimal_payload,
                         has_tracked_property: has_tracked,
                         has_bool_property: has_bool,
                     },
@@ -683,9 +697,14 @@ fn resolve_dir(edge: &EdgeStats, node_type: &str, requested: Option<&str>) -> Re
         Some("both") => "both",
         Some(other) => return Err(format!("direction must be 'out', 'in', or 'both', got '{other}'")),
     };
-    if edge.forward_only && dir != "out" {
+    if !edge.has_inverse && dir != "out" {
+        let reason = if edge.forward_only {
+            "forward_only=true"
+        } else {
+            "static (minimal_payload=true, symmetric=false)"
+        };
         return Err(format!(
-            "edge_type '{}' is forward_only=true and has no inverse index for '{dir}' traversal",
+            "edge_type '{}' is {reason} and has no inverse index (has_inverse=false) for '{dir}' traversal",
             edge.name
         ));
     }
@@ -1012,9 +1031,14 @@ fn build_shared_neighbors(
         return Err(format!("edge_type '{}' does not touch node_type '{nt}'", edge.name));
     }
     let bipartite = !edge.from.eq_ignore_ascii_case(&edge.to);
-    if edge.forward_only && (bipartite || !is_src) {
+    if !edge.has_inverse && (bipartite || !is_src) {
+        let reason = if edge.forward_only {
+            "forward_only=true"
+        } else {
+            "static (minimal_payload=true, symmetric=false)"
+        };
         return Err(format!(
-            "edge_type '{}' is forward_only=true; shared_neighbors requires an inverse index",
+            "edge_type '{}' is {reason} (has_inverse=false); shared_neighbors requires an inverse index",
             edge.name
         ));
     }
@@ -1292,5 +1316,85 @@ mod tests {
         assert!(built.query.contains("WITH n, m ORDER BY r1.tx_count DESC LIMIT 50"));
         assert!(built.query.contains("<-[r2:PAYS]-"));
         assert!(built.query.contains("id(x) <> id(n)"));
+    }
+
+    #[test]
+    fn rejects_static_edge_without_inverse_even_when_forward_only_is_false() {
+        let schema = json!({
+            "max_result_bytes": 536_870_912u64,
+            "node_types": [
+                {"name": "CUSTOMER", "node_count": 100_000},
+                {"name": "LOCATION", "node_count": 500}
+            ],
+            "edge_types": [
+                {
+                    "name": "LIVES_IN",
+                    "from": "CUSTOMER",
+                    "to": "LOCATION",
+                    "pair_count": 100_000,
+                    "src_node_count": 100_000,
+                    "symmetric": false,
+                    "forward_only": false,
+                    "minimal_payload": true
+                }
+            ]
+        });
+        let profile = SchemaProfile::from_schema_json(&schema);
+        let edge = profile.edge("LIVES_IN").unwrap();
+        assert!(!edge.forward_only);
+        assert!(edge.minimal_payload);
+        assert!(!edge.has_inverse);
+
+        let in_err = build_smart_query(
+            &profile,
+            &SmartQueryArgs {
+                intent: SmartQueryIntent::TopNeighbors,
+                node_type: "LOCATION".into(),
+                external_id: Some("Munich|DE".into()),
+                external_ids: vec![],
+                edge_type: Some("LIVES_IN".into()),
+                edge_types: vec![],
+                direction: None,
+                metric: None,
+                funnel_mode: None,
+                min_tx_count: None,
+                min_last_seen_secs: None,
+                min_approx_sum: None,
+                bool_flag: None,
+                min_degree: None,
+                max_degree: None,
+                limit: Some(10),
+                dry_run: false,
+            },
+            None,
+        )
+        .expect_err("static non-symmetric edge must reject inbound top_neighbors");
+        assert!(in_err.contains("has_inverse=false"));
+
+        let shared_err = build_smart_query(
+            &profile,
+            &SmartQueryArgs {
+                intent: SmartQueryIntent::SharedNeighbors,
+                node_type: "CUSTOMER".into(),
+                external_id: Some("cust-bulk-00592".into()),
+                external_ids: vec![],
+                edge_type: Some("LIVES_IN".into()),
+                edge_types: vec![],
+                direction: None,
+                metric: None,
+                funnel_mode: None,
+                min_tx_count: None,
+                min_last_seen_secs: None,
+                min_approx_sum: None,
+                bool_flag: None,
+                min_degree: None,
+                max_degree: None,
+                limit: Some(10),
+                dry_run: false,
+            },
+            None,
+        )
+        .expect_err("static non-symmetric edge must reject shared_neighbors");
+        assert!(shared_err.contains("has_inverse=false"));
     }
 }

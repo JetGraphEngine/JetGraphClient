@@ -405,6 +405,7 @@ impl Jetgraph {
                     "business_meaning": edge.business_meaning,
                     "symmetric": edge.is_symmetric,
                     "forward_only": edge.forward_only,
+                    "has_inverse": edge.has_inverse,
                     "minimal_payload": edge.minimal_payload,
                     "state_ttl_secs": edge.state_ttl_secs,
                     "activity_tick_secs": edge.tick_size_secs,
@@ -1181,23 +1182,20 @@ impl Jetgraph {
                 .get("symmetric")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let forward_only = edge
-                .get("forward_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let has_inverse = edge_has_inverse(edge);
             let from_type = edge.get("from").and_then(Value::as_str).unwrap_or_default();
             let to_type = edge.get("to").and_then(Value::as_str).unwrap_or_default();
             let is_src = from_type == args.node_type.as_str();
             let bipartite = from_type != to_type;
 
-            if forward_only && !is_src {
+            if !has_inverse && !is_src {
                 caveats.push(format!(
-                    "{name} is forward_only=true: inbound traversal from {} is unavailable",
+                    "{name} has has_inverse=false: inbound traversal from {} is unavailable",
                     args.node_type
                 ));
                 sections.insert(
                     name,
-                    json!({ "skipped": true, "reason": "forward_only edge has no inverse index" }),
+                    json!({ "skipped": true, "reason": "edge has no inverse index (has_inverse=false)" }),
                 );
                 continue;
             }
@@ -1249,13 +1247,13 @@ impl Jetgraph {
                 Err(e) => json!({ "error": e }),
             };
             if args.hops == 2 && section.get("error").is_none() {
-                if forward_only && (bipartite || !is_src) {
+                if !has_inverse && (bipartite || !is_src) {
                     caveats.push(format!(
-                        "{name} is forward_only=true: 2-hop shared-counterparty traversal requires an inverse index"
+                        "{name} has has_inverse=false: 2-hop shared-counterparty traversal requires an inverse index"
                     ));
                     section["second_hop"] = json!({
                         "skipped": true,
-                        "reason": "forward_only edge has no inverse index for 2-hop traversal"
+                        "reason": "edge has no inverse index (has_inverse=false) for 2-hop traversal"
                     });
                 } else {
                     let live_deg = self
@@ -1722,11 +1720,7 @@ impl Jetgraph {
                 continue;
             }
             let dir = edge_direction(edge, node_type);
-            let forward_only = edge
-                .get("forward_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if forward_only && dir != "out" {
+            if !edge_has_inverse(edge) && dir != "out" {
                 continue;
             }
             let alias = format!("d{i}");
@@ -1811,13 +1805,9 @@ impl Jetgraph {
                         continue;
                     }
                     let dir = edge_direction(edge, node_type);
-                    let forward_only = edge
-                        .get("forward_only")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if forward_only && dir != "out" {
+                    if !edge_has_inverse(edge) && dir != "out" {
                         caveats.push(format!(
-                            "{name} is forward_only=true: inbound degree() is unavailable"
+                            "{name} has has_inverse=false: inbound degree() is unavailable"
                         ));
                         continue;
                     }
@@ -1864,15 +1854,11 @@ impl Jetgraph {
                 .unwrap_or_default()
                 .to_string();
             let dir = edge_direction(edge, node_type);
-            let forward_only = edge
-                .get("forward_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            // Recency: point tool is outgoing-only; inbound uses an anchored Cypher probe (unless forward_only).
-            let recency_value = if forward_only && dir != "out" {
+            // Recency: point tool is outgoing-only; inbound uses an anchored Cypher probe (when has_inverse=true).
+            let recency_value = if !edge_has_inverse(edge) && dir != "out" {
                 json!({
                     "skipped": true,
-                    "reason": "forward_only edge has no inverse index for inbound recency",
+                    "reason": "edge has no inverse index (has_inverse=false) for inbound recency",
                     "server_time_secs": server,
                 })
             } else if dir == "out" || dir == "both" {
@@ -2252,6 +2238,26 @@ fn edge_direction(edge: &Value, node_type: &str) -> &'static str {
         (true, false) => "out",
         _ => "in",
     }
+}
+
+fn edge_has_inverse(edge: &Value) -> bool {
+    if let Some(v) = edge.get("has_inverse").and_then(Value::as_bool) {
+        return v;
+    }
+    let forward_only = edge
+        .get("forward_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let minimal_payload = edge
+        .get("minimal_payload")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let symmetric = edge
+        .get("symmetric")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let name = edge.get("name").and_then(Value::as_str).unwrap_or_default();
+    !forward_only && (!minimal_payload || symmetric || name.trim().eq_ignore_ascii_case("MEMBER_OF"))
 }
 
 fn tool_ok(value: Value) -> CallToolResult {
