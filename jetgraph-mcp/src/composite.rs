@@ -95,7 +95,7 @@ pub fn activity_may_be_saturated(count: u64, window_secs: u64, tick_secs: u64) -
     if tick_secs == 0 || window_secs == 0 {
         return false;
     }
-    let ticks = window_secs.div_ceil(tick_secs).max(1);
+    let ticks = window_secs.div_ceil(tick_secs).clamp(1, 21);
     let max = 7u128 * ticks as u128;
     (count as u128) * 10 >= max * 9
 }
@@ -235,6 +235,9 @@ mod tests {
     #[test]
     fn saturation_and_bins() {
         assert!(activity_may_be_saturated(147, 3600, 300)); // 12 ticks, max 84*? -> over
+        assert!(activity_may_be_saturated(147, 86_400, 300)); // clamped to 21 ticks (max 147)
+        assert!(activity_may_be_saturated(133, 86_400, 300)); // >= 90% of 147
+        assert!(!activity_may_be_saturated(10, 86_400, 300));
         assert!(!activity_may_be_saturated(1, 3600, 300));
         assert!(histogram_may_be_saturated(&[0, 255, 0]));
         assert!(!histogram_may_be_saturated_for_width(&[0, 255, 10_000], "u16"));

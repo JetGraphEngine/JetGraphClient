@@ -596,9 +596,10 @@ impl Jetgraph {
         } else {
             Some(args.activity_windows_secs.as_slice())
         };
+        let query_time_secs = windows.map(|_| now_secs() as u32);
         match self
             .graph
-            .get_edge_state(&args.edge_type, src, dst, None, windows)
+            .get_edge_state(&args.edge_type, src, dst, query_time_secs, windows)
             .await
         {
             Ok(None) => tool_ok(json!({
@@ -1055,43 +1056,76 @@ impl Jetgraph {
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
         let mut caveats = Vec::new();
-        if edge
+        let minimal_payload = edge
             .get("minimal_payload")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        if minimal_payload {
             caveats.push(
                 "static (minimal_payload) edge: no activity bitmap, tx_count is not an event count"
                     .into(),
             );
         }
-        if comp::activity_may_be_saturated(pair_activity as u64, args.window_secs, tick) {
+        let bitmap_horizon_secs = if minimal_payload || tick == 0 {
+            0
+        } else {
+            tick.saturating_mul(21)
+        };
+        let matched_window_secs = if bitmap_horizon_secs > 0 {
+            args.window_secs.min(bitmap_horizon_secs)
+        } else {
+            args.window_secs
+        };
+        let future_skew = found && last_seen > server;
+        if future_skew {
+            caveats.push(format!(
+                "last_seen_secs ({last_seen}) is {}s ahead of server_time_secs ({server}); future-dated events are excluded from current-time activity and histogram windows",
+                last_seen - server
+            ));
+        }
+        let pair_age = if found {
+            comp::age_secs(server, last_seen)
+        } else {
+            0
+        };
+        let aged_out_of_bitmap =
+            found && !future_skew && bitmap_horizon_secs > 0 && pair_age > bitmap_horizon_secs;
+        if aged_out_of_bitmap {
+            caveats.push(format!(
+                "pair last_seen is {}s old, outside the 21-tick activity bitmap horizon ({}s = 21 * {}s); activity_counts is 0 and concentration cannot be computed for window_secs={} (lifetime tx_count={})",
+                pair_age, bitmap_horizon_secs, tick, args.window_secs, tx_count
+            ));
+        } else if bitmap_horizon_secs > 0 && args.window_secs > bitmap_horizon_secs {
+            caveats.push(format!(
+                "requested window_secs={} exceeds the 21-tick activity bitmap horizon ({}s = 21 * {}s); matched-window concentration uses {}s for both pair activity and node histogram",
+                args.window_secs, bitmap_horizon_secs, tick, matched_window_secs
+            ));
+        }
+        if comp::activity_may_be_saturated(pair_activity as u64, matched_window_secs, tick) {
             caveats.push("pair activity_counts may be saturated (3-bit ticks cap at 7): treat as lower bound".into());
         }
         // Matched-window node total for concentration (source side only).
-        let mut concentration = comp::concentration(pair_activity, 0.0);
+        let mut concentration = comp::concentration(0.0, 0.0);
         let mut node_total = Value::Null;
         let hist_enabled = edge
             .pointer("/node_histogram/enabled_for_src")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if found
+            && !minimal_payload
+            && !future_skew
+            && !aged_out_of_bitmap
             && hist_enabled
             && edge.get("from").and_then(Value::as_str) == Some(args.src_type.as_str())
         {
-            let (wh, wd) = if args.window_secs % 86_400 == 0 {
-                (0, (args.window_secs / 86_400) as u32)
-            } else {
-                ((args.window_secs.div_ceil(3600)) as u32, 0)
-            };
             if let Ok(hist) = result_json(
                 self.get_histogram(Parameters(HistogramArgs {
                     node_type: args.src_type.clone(),
                     external_id: args.src_id.clone(),
                     edge_type: args.edge_type.clone(),
-                    window_hours: wh,
-                    window_days: wd,
-                    window_secs: 0,
+                    window_hours: 0,
+                    window_days: 0,
+                    window_secs: matched_window_secs,
                 }))
                 .await,
             ) {
@@ -1110,10 +1144,18 @@ impl Jetgraph {
             "investigate_relationship",
             server,
             json!({ "edge_type": args.edge_type, "src": format!("{}:{}", args.src_type, args.src_id), "dst": format!("{}:{}", args.dst_type, args.dst_id) }),
-            json!({ "pair": state, "node_total_events_matched_window": node_total, "edge": {
-                "state_ttl_secs": ttl, "activity_tick_secs": tick,
-                "tracked_property": edge.get("tracked_property"), "minimal_payload": edge.get("minimal_payload"),
-            }}),
+            json!({
+                "pair": state,
+                "node_total_events_matched_window": node_total,
+                "matched_window_secs": matched_window_secs,
+                "edge": {
+                    "state_ttl_secs": ttl,
+                    "activity_tick_secs": tick,
+                    "activity_bitmap_horizon_secs": bitmap_horizon_secs,
+                    "tracked_property": edge.get("tracked_property"),
+                    "minimal_payload": edge.get("minimal_payload"),
+                }
+            }),
             json!({
                 "novelty": comp::novelty(found, tx_count, ttl),
                 "age_secs": if found { json!(comp::age_secs(server, last_seen)) } else { Value::Null },
