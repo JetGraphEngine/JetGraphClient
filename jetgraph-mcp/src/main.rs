@@ -715,7 +715,7 @@ impl Jetgraph {
     }
 
     #[tool(
-        description = "Customers or other nodes that share neighbors with this node on the given edge types. The score is weighted overlap. This call does not write SIMILAR_TO edges. k is at most 25."
+        description = "Peers that share neighbors with this node on the given edge types (works from either the from-side or to-side of edges with has_inverse=true, and on symmetric edges; errors on unrelated node types or has_inverse=false edges). The score is weighted Jaccard overlap. This call does not write SIMILAR_TO edges. k is at most 25."
     )]
     async fn find_similar(&self, Parameters(args): Parameters<SimilarArgs>) -> CallToolResult {
         let k = match guard::clamp_page(args.k, 10, MAX_SIMILAR) {
