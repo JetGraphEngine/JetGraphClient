@@ -470,7 +470,7 @@ impl Jetgraph {
     }
 
     #[tool(
-        description = "One page of neighbors on one edge type. Returns ids and created_at_us (epoch MICROseconds) only: no pair payload (tx_count, approx_sum, bins) and no recency ordering, so use cypher_read for payloads. Pass direction 'in' when starting from the edge type's 'to' node. Use next_cursor to continue. Maximum 100."
+        description = "One page of neighbors on one edge type. Returns ids and last_seen_secs (epoch seconds) only: no pair payload (tx_count, approx_sum, bins) and no recency ordering, so use cypher_read for payloads. Pass direction 'in' when starting from the edge type's 'to' node. Use next_cursor to continue. Maximum 100."
     )]
     async fn get_neighbors(&self, Parameters(args): Parameters<NeighborsArgs>) -> CallToolResult {
         let limit = match guard::clamp_page(args.limit, DEFAULT_PAGE, MAX_PAGE) {
@@ -499,7 +499,7 @@ impl Jetgraph {
                             "node_type": edge.neighbor_node_type,
                             "external_id": edge.neighbor_external_id,
                             "node_id": edge.neighbor_node_id,
-                            "created_at_us": edge.created_at_us,
+                            "last_seen_secs": edge.created_at_us / 1_000_000,
                         })
                     })
                     .collect();
@@ -1387,7 +1387,7 @@ impl Jetgraph {
     }
 
     #[tool(
-        description = "SMART QUERY BUILDER (preferred over hand-written Cypher on large/10M+ graphs): compiles a structured analytical intent into graph-aware, indexed, bounded Cypher using live node/edge cardinality, forward_only flags, and O(1) anchor degrees. Intents: 'batch_degrees', 'top_entities', 'top_neighbors', 'shared_neighbors', 'cohort_funnel'. Pass dry_run=true to preview the generated Cypher and EXPLAIN cost analysis without executing."
+        description = "SMART QUERY BUILDER (preferred over hand-written Cypher on large/10M+ graphs): compiles a structured analytical intent into graph-aware, indexed, bounded Cypher using live node/edge cardinality, has_inverse flags, and O(1) anchor degrees. Intents: 'batch_degrees', 'top_entities', 'top_neighbors', 'shared_neighbors', 'cohort_funnel'. Pass dry_run=true to preview the generated Cypher and EXPLAIN cost analysis without executing."
     )]
     async fn smart_query(&self, Parameters(args): Parameters<qb::SmartQueryArgs>) -> CallToolResult {
         let schema = match self.schema_value().await {
@@ -2523,7 +2523,7 @@ mod handshake {
             "state_ttl_secs",
             "approximate",
             "server_time_secs",
-            "created_at_us",
+            "last_seen_secs",
             "ANALYSIS PLAYBOOK",
             "HOW TO REPORT",
             "MemoryLimitExceeded",
